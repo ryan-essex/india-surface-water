@@ -162,6 +162,1260 @@ size_ok <- tryCatch(regions_fc$size()$getInfo(), error = function(e) 0)
 message(sprintf("Matched GAUL regions: %s", size_ok))
 stopifnot(size_ok > 0)
 
+## ===============================
+## QC BATCH EXPORTER (server-side)
+## ===============================
+
+# ---- config knobs ----
+QC_BUFFER_M            <- 50000L     # AOI buffer for ships/near-water
+QC_TILE_SCALE          <- 4L
+QC_MAX_PIX             <- 1e13
+QC_REGIONS_PER_CHUNK   <- 50L        # how many ADM1s per export file
+QC_PAUSE_BETWEEN_TASKS <- 0.3        # seconds, to avoid request_id collisions
+QC_GHSL_SCALE_M <- 100L   # GHSL built_surface native scale (m)
+QC_GEOM_SIMPLIFY_M   <- 3000L    # simplify region geoms before reduceRegion
+
+# Reuse datasets / helpers from your QC block (already defined above):
+# - gsw/occ/sea, wpop, era5, chirps, viirs, dmsp
+# - WATER_THRESH, PROJ_M500, PROJ_M10000
+# - pop_native_for_year(), ghsl_m2_for_year(), era_bands_for_year(),
+#   precip_for_year(), nl_image_for_year(), vessels_img_for_year(),
+#   sar_ship_idx_for_year(), wealth_img_base
+# - region_aoi()
+
+# Small helper for NA (NaN) on server
+.ee_nan <- function() ee$Number(0)$divide(ee$Number(0))
+
+# Build one EE mapper that turns a region Feature into a QC Feature (server-side)
+
+# keep your knobs as-is, incl. QC_GHSL_SCALE_M <- 100L
+
+ee_qc_mapper <- function(y_int) {
+  function(f) {
+    f <- ee$Feature(f)
+    
+    # ---- local constants/knobs (no free vars) ----
+    water_thresh <- 10L
+    buffer_m     <- QC_BUFFER_M
+    ghsl_scale_m <- QC_GHSL_SCALE_M
+    proj_m500    <- ee$Projection("EPSG:3857")$atScale(500L)
+    proj_m10000  <- ee$Projection("EPSG:3857")$atScale(10000L)
+    gfw_id       <- "GFW/GFF/V1/vessel_hours"
+    include_sar  <- FALSE    # flip to TRUE when you actually implement SAR
+    
+    # ---- datasets (all local) ----
+    gsw   <- ee$Image("JRC/GSW1_4/GlobalSurfaceWater")
+    occ_  <- gsw$select("occurrence")
+    sea_  <- gsw$select("seasonality")
+    chirp <- ee$ImageCollection("UCSB-CHG/CHIRPS/DAILY")
+    era5c <- ee$ImageCollection("ECMWF/ERA5_LAND/HOURLY")
+    viir  <- ee$ImageCollection("NOAA/VIIRS/DNB/MONTHLY_V1/VCMSLCFG")
+    dmsp  <- ee$ImageCollection("NOAA/DMSP-OLS/NIGHTTIME_LIGHTS")
+    wpopc <- ee$ImageCollection("WorldPop/GP/100m/pop")
+    
+    # wealth (optional RWI asset) -> NA image if not provided
+    wealth_img <- {
+      if (exists("RWI_IMAGE_ASSET") && is.character(RWI_IMAGE_ASSET) && nzchar(RWI_IMAGE_ASSET)) {
+        ee$Image(RWI_IMAGE_ASSET)$toFloat()$rename("wealth")
+      } else {
+        ee$Image$constant(0)$updateMask(ee$Image$constant(0))$rename("wealth")
+      }
+    }
+    
+    # ---- identities / AOI ----
+    geom_raw <- f$geometry()
+    geom     <- geom_raw$simplify(ee$Number(QC_GEOM_SIMPLIFY_M))     # << new
+    aoi      <- geom$transform("EPSG:3857", 1)$buffer(as.integer(buffer_m))$
+      transform("EPSG:4326", 1)     
+    
+    # ---- near-water mask @ true 500 m ----
+    any_m  <- occ_$gt(water_thresh)$reproject(proj_m500)
+    dist_m <- any_m$distance(ee$Kernel$euclidean(1))
+    m500   <- dist_m$lte(500L)
+    
+    # ---- per-year images (inline helpers) ----
+    y_i <- as.integer(y_int)
+    
+    # WorldPop native (2000..2020)
+    y_pop  <- max(min(y_i, 2020L), 2000L)
+    pop_nat <- wpopc$filterDate(sprintf("%d-01-01", y_pop), sprintf("%d-12-31", y_pop))$
+      mosaic()$toFloat()$clip(aoi)$rename("pop_nat")
+    
+    # GHSL built_surface m² @ ~100 m (multi-epoch snapped to 5y)
+    snap5 <- max(min(round(y_i/5)*5, 2030L), 1975L)
+    ghsl_m2 <- ee$Image(sprintf("JRC/GHSL/P2023A/GHS_BUILT_S/%d", snap5))$
+      select("built_surface")$toFloat()$clip(aoi)
+    
+    # ERA5 bands (tmean °C, hot days >=30 °C, wind p95)
+    era_y <- era5c$
+      filterDate(sprintf("%d-01-01", y_i), sprintf("%d-12-31", y_i))$
+      filter(ee$Filter$calendarRange(12L, 12L, "hour"))$
+      select(c("temperature_2m","u_component_of_wind_10m","v_component_of_wind_10m"))$
+      map(function(img){
+        t <- img$select("temperature_2m")$subtract(273.15)$rename("t_mean_c")
+        w <- img$select("u_component_of_wind_10m")$hypot(img$select("v_component_of_wind_10m"))$rename("wind10m")
+        t$addBands(w)
+      })
+    era_img <- era_y$select("t_mean_c")$mean()$
+      addBands(era_y$select("t_mean_c")$map(function(i) i$gte(30))$sum()$toFloat()$rename("hot_days_ge30"))$
+      addBands(era_y$select("wind10m")$reduce(ee$Reducer$percentile(list(95)))$toFloat()$rename("wind10m_p95"))
+    
+    # CHIRPS yearly precip (mm)
+    prcp_img <- chirp$filterDate(sprintf("%d-01-01", y_i), sprintf("%d-12-31", y_i))$sum()$toFloat()$rename("prcp")
+    
+    # Night lights (prefer VIIRS else DMSP else 0)
+    viirs_y <- viir$filterDate(sprintf("%d-01-01", y_i), sprintf("%d-12-31", y_i))$select("avg_rad")
+    y_dmsp  <- max(min(y_i, 2013L), 2000L)
+    dmsp_y  <- dmsp$filter(ee$Filter$eq("year", y_dmsp))$select("stable_lights")
+    nl_img  <- ee$Image(ee$Algorithms$If(
+      viirs_y$size()$gt(0), viirs_y$mean()$toFloat()$rename("nl"),
+      ee$Algorithms$If(dmsp_y$size()$gt(0), dmsp_y$mosaic()$toFloat()$rename("nl"),
+                       ee$Image$constant(0)$toFloat()$rename("nl"))
+    ))
+    
+    # Ships (pure EE path; cannot “catch” TOU errors here)
+    ship_img <- {
+      gfw <- ee$ImageCollection(gfw_id)$
+        filterDate(sprintf("%d-01-01", y_i), sprintf("%d-12-31", y_i))$
+        filterBounds(aoi)
+      
+      zeros3 <- ee$Image$constant(list(0,0,0))$toFloat()$rename(c("vess_km2","gfw_imgs","vhours_sum"))$reproject(proj_m10000)
+      flag   <- ee$Image$constant(0)$toFloat()$rename("gfw_eval_failed")$reproject(proj_m10000)
+      
+      ee$Image(ee$Algorithms$If(
+        gfw$size()$gt(0),
+        {
+          vh  <- gfw$sum()$unmask(0)$reproject(proj_m10000)
+          vh1 <- ee$Image(ee$Algorithms$If(
+            vh$bandNames()$size()$gt(1),
+            vh$reduce(ee$Reducer$sum())$rename("vhours"),
+            vh$rename("vhours")))$reproject(proj_m10000)
+          pxk2 <- ee$Image$pixelArea()$divide(1e6)$reproject(proj_m10000)
+          vess <- vh1$divide(pxk2)$rename("vess_km2")$unmask(0)$reproject(proj_m10000)
+          imgs <- ee$Image$constant(ee$Number(gfw$size()))$toFloat()$rename("gfw_imgs")$reproject(proj_m10000)
+          vess$addBands(imgs)$addBands(vh1$rename("vhours_sum"))$addBands(flag)$unmask(0)$reproject(proj_m10000)
+        },
+        zeros3$addBands(flag)
+      ))
+    }
+    
+    # SAR (placeholder → zeros)
+    sar_img <- if (include_sar) {
+      # TODO: implement if/when needed
+      ee$Image$constant(0)$rename("sar_ship")$reproject(proj_m10000)
+    } else {
+      ee$Image$constant(0)$rename("sar_ship")$reproject(proj_m10000)
+    }
+    
+    # ---- totals/sums ----
+    area_km2 <- ee$Number(
+      ee$Image$pixelArea()$rename("a")$
+        reduceRegion(ee$Reducer$sum(), geom, scale = 100L,
+                     maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE)$
+        get("a")
+    )$divide(1e6)
+    
+    pop_total <- pop_nat$unmask(0)$reduceRegion(
+      ee$Reducer$sum(), geom, scale = 100L,
+      maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE
+    )$get("pop_nat")
+    
+    pop_n500 <- pop_nat$updateMask(m500)$unmask(0)$reduceRegion(
+      ee$Reducer$sum(), geom, scale = 100L,
+      maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE
+    )$get("pop_nat")
+    
+    built_m2 <- ghsl_m2$unmask(0)$reduceRegion(
+      ee$Reducer$sum(), geom, scale = ghsl_scale_m,
+      maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE
+    )$get("built_surface")
+    built_km2 <- ee$Algorithms$If(
+      ee$Number(built_m2)$gte(0), ee$Number(built_m2)$divide(1e6),
+      ee$Number(0)$divide(ee$Number(0))
+    )
+    
+    # BUGFIX: rename before reduce so the band exists
+    built_n500_m2 <- ghsl_m2$updateMask(m500)$rename("built_m2_n500")$unmask(0)$reduceRegion(
+      ee$Reducer$sum(), geom, scale = ghsl_scale_m,
+      maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE
+    )$get("built_m2_n500")
+    built_n500 <- ee$Algorithms$If(
+      ee$Number(built_n500_m2)$gte(0), ee$Number(built_n500_m2)$divide(1e6),
+      ee$Number(0)$divide(ee$Number(0))
+    )
+    
+    water_any_km2 <- occ_$gt(water_thresh)$selfMask()$
+      multiply(ee$Image$pixelArea()$divide(1e6))$rename("w")$
+      reduceRegion(ee$Reducer$sum(), geom, scale = 30L,
+                   maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE)$
+      get("w")
+    
+    water_perm_km2 <- sea_$eq(12)$selfMask()$
+      multiply(ee$Image$pixelArea()$divide(1e6))$rename("wp")$
+      reduceRegion(ee$Reducer$sum(), geom, scale = 30L,
+                   maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE)$
+      get("wp")
+    
+    shoreline_km <- ee$Algorithms$CannyEdgeDetector(
+      occ_$gt(water_thresh)$selfMask()$toUint8(), 0.7, 1
+    )$focal_max(1)$gt(0)$
+      multiply(ee$Image$pixelArea()$sqrt())$divide(1000)$rename("L")$
+      reduceRegion(ee$Reducer$sum(), geom, scale = 30L,
+                   maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE)$
+      get("L")
+    
+    # flood pop (<=5 m + within 500 m of water)
+    fab <- ee$ImageCollection("projects/sat-io/open-datasets/FABDEM")$select("b1")$mosaic()$clip(aoi)
+    flood_mask <- fab$lt(5)$And(dist_m$lte(500))$selfMask()
+    pop_flood <- pop_nat$updateMask(flood_mask)$unmask(0)$reduceRegion(
+      ee$Reducer$sum(), geom, scale = 100L,
+      maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE
+    )$get("pop_nat")
+    
+    # ---- means ----
+    tmean    <- era_img$reduceRegion(ee$Reducer$mean(), geom, scale = 10000L,
+                                     maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE)$get("t_mean_c")
+    hot30    <- era_img$reduceRegion(ee$Reducer$mean(), geom, scale = 10000L,
+                                     maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE)$get("hot_days_ge30")
+    wind_p95 <- era_img$reduceRegion(ee$Reducer$mean(), geom, scale = 10000L,
+                                     maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE)$get("wind10m_p95")
+    prcp     <- prcp_img$reduceRegion(ee$Reducer$mean(), geom, scale = 5000L,
+                                      maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE)$get("prcp")
+    nl       <- nl_img$reduceRegion(ee$Reducer$mean(),  geom, scale = 500L,
+                                    maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE)$get("nl")
+    rwi_n500 <- wealth_img$updateMask(m500)$reduceRegion(
+      ee$Reducer$mean(), geom, scale = 10000L,
+      maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE)$get("wealth")
+    
+    vess_km2 <- ship_img$select("vess_km2")$reduceRegion(ee$Reducer$mean(), geom, scale = 10000L,
+                                                         maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE)$get("vess_km2")
+    gfw_imgs <- ship_img$select("gfw_imgs")$reduceRegion(ee$Reducer$mean(), geom, scale = 10000L,
+                                                         maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE)$get("gfw_imgs")
+    vhours_sum <- ship_img$select("vhours_sum")$reduceRegion(ee$Reducer$sum(), geom, scale = 10000L,
+                                                             maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE)$get("vhours_sum")
+    gfw_eval_failed <- ship_img$select("gfw_eval_failed")$reduceRegion(ee$Reducer$mean(), geom, scale = 10000L,
+                                                                       maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE)$get("gfw_eval_failed")
+    sar_ship <- sar_img$reduceRegion(ee$Reducer$mean(), geom, scale = 10000L,
+                                     maxPixels = QC_MAX_PIX, bestEffort = TRUE, tileScale = QC_TILE_SCALE)$get("sar_ship")
+    
+    # ---- derived ----
+    nan <- ee$Number(0)$divide(ee$Number(0))
+    water_any_share  <- ee$Algorithms$If(ee$Number(area_km2)$gt(0), ee$Number(water_any_km2)$divide(area_km2), nan)
+    water_perm_share <- ee$Algorithms$If(ee$Number(area_km2)$gt(0), ee$Number(water_perm_km2)$divide(area_km2), nan)
+    shore_dens       <- ee$Algorithms$If(ee$Number(area_km2)$gt(0), ee$Number(shoreline_km)$divide(area_km2), nan)
+    crowd            <- ee$Algorithms$If(ee$Number(built_km2)$gt(0), ee$Number(pop_total)$divide(built_km2), nan)
+    crowd_n500       <- ee$Algorithms$If(ee$Number(built_n500)$gt(0), ee$Number(pop_n500)$divide(built_n500), nan)
+    wealth_nl        <- nl  # night-lights as wealth proxy
+    
+    f$set(list(
+      a0 = f$get("adm0_name"),
+      a1 = f$get("adm1_name"),
+      ac = f$get("adm1_code"),
+      yr = y_i,
+      
+      pop_total = pop_total,
+      built_km2 = built_km2,
+      water_any_km2 = water_any_km2,
+      water_perm_km2 = water_perm_km2,
+      water_any_share = water_any_share,
+      water_perm_share = water_perm_share,
+      shoreline_km = shoreline_km,
+      shore_dens = shore_dens,
+      pop_flood = pop_flood,
+      pop_n500 = pop_n500,
+      crowd = crowd,
+      crowd_n500 = crowd_n500,
+      
+      rwi_n500 = rwi_n500,
+      wealth_nl = wealth_nl,
+      
+      tmean = tmean, hot30 = hot30, wind_p95 = wind_p95, prcp = prcp, nl = nl,
+      
+      vess_km2 = vess_km2, sar_ship = sar_ship,
+      gfw_imgs = gfw_imgs, vhours_sum = vhours_sum, gfw_eval_failed = gfw_eval_failed
+    ))$setGeometry(NULL)
+  }
+}
+
+
+# Build an EE FeatureCollection for a chunk of ADM1 codes in a given year
+ee_qc_fc_for_codes_year <- function(codes_chr, y_int) {
+  subfc <- regions_fc$filter(
+    ee$Filter$inList("adm1_code", ee$List(as.list(as.character(codes_chr))))
+  )
+  subfc$map(ee_qc_mapper(as.integer(y_int)))$
+    map(function(f) ee$Feature(NULL, ee$Feature(f)$toDictionary()))
+}
+
+# Ordered column list for export
+QC_COLS <- c(
+  "a0","a1","ac","yr",
+  "pop_total","built_km2",
+  "water_any_km2","water_perm_km2","water_any_share","water_perm_share",
+  "shoreline_km","shore_dens",
+  "pop_flood",
+  "pop_n500","crowd","crowd_n500",
+  "rwi_n500","wealth_nl",
+  "tmean","hot30","wind_p95","prcp","nl",
+  "vess_km2","sar_ship","gfw_imgs","vhours_sum","gfw_eval_failed"
+)
+
+# --- launcher: per-year, chunked over ADM1s ---
+launch_qc_exports <- function(years,
+                              regions_per_chunk = QC_REGIONS_PER_CHUNK,
+                              folder = "ee_drowning_exports",
+                              prefix_base = "qc_full",
+                              pause_between_tasks = QC_PAUSE_BETWEEN_TASKS) {
+  codes <- as.character(reticulate::py_to_r(regions_fc$aggregate_array("adm1_code")$getInfo()))
+  yrs   <- sort(unique(as.integer(years)))
+  
+  tasks <- list()
+  for (yy in yrs) {
+    message("=== Year ", yy, " ===")
+    idx <- seq_along(codes)
+    chunks <- split(codes, ceiling(idx / regions_per_chunk))
+    for (i in seq_along(chunks)) {
+      fc  <- ee_qc_fc_for_codes_year(chunks[[i]], yy)
+      suf <- sprintf("y%04d_chunk%03d", yy, i)
+      desc <- sprintf("qc_%s", suf)
+      pfx  <- sprintf("%s_%s", prefix_base, suf)
+      
+      # Use your Python Drive exporter with retry
+      task <- .py_export_table_to_drive(
+        fc, description = desc, folder = folder,
+        prefix = pfx, selectors = reticulate::r_to_py(QC_COLS)
+      )
+      tasks <- c(tasks, list(task))
+      if (pause_between_tasks > 0) Sys.sleep(pause_between_tasks)
+    }
+  }
+  invisible(tasks)
+}
+
+# --- Ensure the Python Drive exporter exists ---
+ensure_py_exporter <- function() {
+  if (!exists(".py_export_table_to_drive", inherits = TRUE)) {
+    reticulate::py_run_string(
+      "import ee, time, random
+def _export_table_to_drive(fc, description, folder, prefix, selectors, max_retries=3):
+    base_desc = description
+    base_pfx  = prefix
+    attempt = 0
+    while True:
+        suf = hex(random.getrandbits(16))[2:]
+        desc = f'{base_desc}_{suf}'
+        pfx  = f'{base_pfx}_{suf}'
+        try:
+            task = ee.batch.Export.table.toDrive(
+                collection=fc, description=desc, folder=folder,
+                fileNamePrefix=pfx, fileFormat='CSV', selectors=selectors
+            )
+            task.start()
+            return task
+        except Exception as e:
+            msg = str(e)
+            attempt += 1
+            if ('request_id' in msg) or ('Operation was already started' in msg):
+                if attempt <= max_retries:
+                    time.sleep((2 ** attempt) + random.random())
+                    continue
+            raise
+")
+    assign(".py_export_table_to_drive",
+           reticulate::py_eval("_export_table_to_drive"),
+           envir = .GlobalEnv)
+  }
+}
+
+ensure_py_exporter()
+
+
+# ===== RUN IT =====
+# years_to_run <- sort(unique(gbd_sub$year))     # or set explicit years
+# tasks <- launch_qc_exports(years_to_run, regions_per_chunk = 50)
+# Optionally: lapply(tasks, ee_wait_task)   # if you want to poll
+
+########################################################################
+## Download
+########################################################################
+
+
+
+
+
+
+
+########################################################################
+## Descriptive
+########################################################################
+
+
+
+
+########################################################################
+## Modelling
+########################################################################
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+##############################################################################
+## Mapping - basic water x population density
+##############################################################################
+
+# --- deps ---
+library(reticulate)
+library(leaflet)
+library(leafsync)
+library(htmltools)
+
+stopifnot(exists("ee"))
+
+# --- GAUL lookup (client-side once) ---
+gaul_l1 <- ee$FeatureCollection("FAO/GAUL/2015/level1")
+
+canon <- function(x){
+  x <- ifelse(is.na(x), "", x)
+  x <- tolower(iconv(x, to = "UTF-8"))
+  x <- gsub("[’'`]", "", x)
+  x <- gsub("&", " and ", x)
+  x <- gsub("[^a-z0-9]+", "", x)
+  trimws(x)
+}
+
+gaul_df <- {
+  a0 <- reticulate::py_to_r(gaul_l1$aggregate_array("ADM0_NAME")$getInfo())
+  a1 <- reticulate::py_to_r(gaul_l1$aggregate_array("ADM1_NAME")$getInfo())
+  cd <- reticulate::py_to_r(gaul_l1$aggregate_array("ADM1_CODE")$getInfo())
+  stopifnot(length(a0) == length(a1), length(a0) == length(cd))
+  data.frame(
+    adm0 = a0,
+    adm1 = a1,
+    code = as.integer(cd),
+    adm0_c = canon(a0),
+    adm1_c = canon(a1),
+    stringsAsFactors = FALSE
+  )
+}
+
+find_gaul_code <- function(adm0, adm1) {
+  c0 <- canon(adm0); c1 <- canon(adm1)
+  
+  # try exact canonical match within country
+  sub <- gaul_df[gaul_df$adm0_c == c0, , drop = FALSE]
+  if (nrow(sub)) {
+    hit <- sub[sub$adm1_c == c1, , drop = FALSE]
+    if (nrow(hit)) return(hit[1, c("code","adm0","adm1")])
+    # fuzzy within country (smallest edit distance on adm1_c)
+    d <- adist(c1, sub$adm1_c)
+    i <- which.min(d)
+    if (length(i) && is.finite(d[i])) return(sub[i, c("code","adm0","adm1")])
+  }
+  
+  # fallback: fuzzy across all countries on both fields
+  d0 <- adist(c0, gaul_df$adm0_c)
+  j0 <- which.min(d0)
+  sub2 <- gaul_df[gaul_df$adm0_c == gaul_df$adm0_c[j0], , drop = FALSE]
+  d1 <- adist(c1, sub2$adm1_c)
+  j1 <- which.min(d1)
+  sub2[j1, c("code","adm0","adm1")]
+}
+
+get_gaul_feat_by_code <- function(code_int) {
+  gaul_l1$filter(ee$Filter$eq("ADM1_CODE", as.integer(code_int)))$first()
+}
+
+region_aoi_from_feat <- function(f, buffer_km = 40) {
+  geom <- ee$Feature(f)$geometry()
+  geom$transform("EPSG:3857", 1)$buffer(as.integer(buffer_km * 1000))$transform("EPSG:4326", 1)
+}
+
+ee_tile_url <- function(img, vis_params = list()) {
+  md <- img$getMapId(reticulate::r_to_py(vis_params))
+  # prefer tile_fetcher url_format, fallback to manual
+  url_fmt <- tryCatch(reticulate::py_to_r(md$tile_fetcher$url_format), error = function(e) NULL)
+  if (is.null(url_fmt)) {
+    md_r <- reticulate::py_to_r(md)
+    url_fmt <- sprintf("https://earthengine.googleapis.com/map/%s/{z}/{x}/{y}?token=%s",
+                       md_r$mapid, md_r$token)
+  }
+  url_fmt
+}
+
+make_water_pop_map <- function(adm0, adm1, water_thresh = 10L, buffer_km = 40) {
+  hit <- find_gaul_code(adm0, adm1)
+  f   <- get_gaul_feat_by_code(hit$code)
+  aoi <- region_aoi_from_feat(f, buffer_km)
+  
+  # datasets
+  gsw  <- ee$Image("JRC/GSW1_4/GlobalSurfaceWater")
+  wpop <- ee$ImageCollection("WorldPop/GP/100m/pop")
+  
+  # layers
+  water_mask <- gsw$select("occurrence")$gt(as.integer(water_thresh))$selfMask()
+  pop2020    <- wpop$filterDate("2020-01-01", "2020-12-31")$mosaic()$toFloat()
+  
+  # styling: log1p pop + blue water overlay
+  pop_log <- pop2020$add(1)$log()
+  pop_vis <- pop_log$visualize(
+    min = 0, max = 6,
+    palette = c("#ffffff","#fff7bc","#fec44f","#fe9929","#ec7014","#cc4c02","#993404")
+  )
+  water_vis <- water_mask$visualize(min = 0, max = 1, palette = c("#69b3ff"))
+  composite <- pop_vis$blend(water_vis)
+  
+  url <- ee_tile_url(composite)
+  
+  # bounds from AOI
+  bb <- reticulate::py_to_r(aoi$bounds(1)$coordinates()$getInfo())[[1]]
+  lngs <- vapply(bb, function(pt) pt[[1]], numeric(1))
+  lats <- vapply(bb, function(pt) pt[[2]], numeric(1))
+  lng1 <- min(lngs); lat1 <- min(lats); lng2 <- max(lngs); lat2 <- max(lats)
+  
+  title_html <- sprintf(
+    "<div style='background:rgba(0,0,0,0.5);color:#fff;padding:6px 10px;border-radius:6px;font-weight:600'>
+     %s — %s</div>", hit$adm1, hit$adm0)
+  
+  leaflet(options = leafletOptions(minZoom = 2, preferCanvas = TRUE)) %>%
+    addProviderTiles("CartoDB.Positron") %>%
+    addTiles(urlTemplate = url, options = tileOptions(opacity = 0.9)) %>%
+    fitBounds(lng1, lat1, lng2, lat2) %>%
+    addScaleBar(position = "bottomleft") %>%
+    addControl(html = HTML(title_html), position = "topleft")
+}
+
+# ---- four varied regions (the matching is robust; tweak as you like) ----
+regions <- list(
+  list(adm0 = "Bangladesh",  adm1 = "Dhaka"),            # dense + watery
+  list(adm0 = "Netherlands", adm1 = "Zuid-Holland"),     # dense + estuaries
+  list(adm0 = "Peru",        adm1 = "Loreto"),           # wet & sparse
+  list(adm0 = "Australia",   adm1 = "Northern Territory")# dry & sparse
+)
+
+maps <- lapply(regions, function(r) make_water_pop_map(r$adm0, r$adm1))
+
+# ---- synced 2×2 lattice (streams tiles from EE) ----
+leafsync::latticeView(maps[[1]], maps[[2]], maps[[3]], maps[[4]], ncol = 2, sync = TRUE)
+
+####################
+##
+##############################
+
+# Standalone HTML map: log(population) + water + admin boundaries + labels
+# Requires: ee initialized; packages leaflet, htmlwidgets, reticulate
+
+library(reticulate)
+library(leaflet)
+library(htmlwidgets)
+
+gaul_l1 <- ee$FeatureCollection("FAO/GAUL/2015/level1")
+
+canon <- function(x){
+  x <- ifelse(is.na(x), "", x)
+  x <- tolower(iconv(x, to = "UTF-8"))
+  x <- gsub("[’'`]", "", x)
+  x <- gsub("&", " and ", x)
+  gsub("[^a-z0-9]+", "", x)
+}
+
+.gauld <- local({
+  a0 <- reticulate::py_to_r(gaul_l1$aggregate_array("ADM0_NAME")$getInfo())
+  a1 <- reticulate::py_to_r(gaul_l1$aggregate_array("ADM1_NAME")$getInfo())
+  cd <- reticulate::py_to_r(gaul_l1$aggregate_array("ADM1_CODE")$getInfo())
+  data.frame(adm0=a0, adm1=a1, code=as.integer(cd),
+             a0c=canon(a0), a1c=canon(a1), stringsAsFactors = FALSE)
+})
+
+find_gaul_code <- function(adm0, adm1){
+  a0c <- canon(adm0); a1c <- canon(adm1)
+  sub <- .gauld[.gauld$a0c == a0c, , drop=FALSE]
+  if (nrow(sub)) {
+    hit <- sub[sub$a1c == a1c, , drop=FALSE]
+    if (nrow(hit)) return(hit[1, c("code","adm0","adm1")])
+    i <- which.min(adist(a1c, sub$a1c)); return(sub[i, c("code","adm0","adm1")])
+  }
+  j0 <- which.min(adist(a0c, .gauld$a0c))
+  sub2 <- .gauld[.gauld$a0c == .gauld$a0c[j0], , drop=FALSE]
+  j1 <- which.min(adist(a1c, sub2$a1c)); sub2[j1, c("code","adm0","adm1")]
+}
+
+make_water_pop_html <- function(adm0, adm1,
+                                outfile = "water_pop_map.html",
+                                water_thresh = 5L,
+                                buffer_km = 40) {
+  hit <- find_gaul_code(adm0, adm1)
+  stopifnot(nrow(hit) == 1)
+  
+  f      <- gaul_l1$filter(ee$Filter$eq("ADM1_CODE", as.integer(hit$code)))$first()
+  geom   <- ee$Feature(f)$geometry()
+  aoi    <- geom$transform("EPSG:3857", 1)$buffer(as.integer(buffer_km*1000))$transform("EPSG:4326", 1)
+  
+  # datasets (all CLIPPED)
+  gsw   <- ee$Image("JRC/GSW1_4/GlobalSurfaceWater")
+  wpop  <- ee$ImageCollection("WorldPop/GP/100m/pop")
+  
+  water_mask <- gsw$select("occurrence")$gt(as.integer(water_thresh))$selfMask()$clip(aoi)
+  pop2020    <- wpop$filterDate("2020-01-01","2020-12-31")$mosaic()$toFloat()$clip(aoi)
+  
+  # --- admin boundaries (painted in EE so they sit above the heat) ---
+  gaul_l0 <- ee$FeatureCollection("FAO/GAUL/2015/level0")
+  fc_l0   <- gaul_l0$filter(ee$Filter$eq("ADM0_NAME", hit$adm0))
+  fc_l1   <- gaul_l1$filter(ee$Filter$eq("ADM0_NAME", hit$adm0))
+  # outline image: thin dark country boundary + thin ADM1 boundaries + bold highlight for selected ADM1
+  outline_country <- ee$Image()$byte()$paint(fc_l0, 1, 2)
+  outline_l1      <- ee$Image()$byte()$paint(fc_l1, 1, 1)
+  outline_adm1    <- ee$Image()$byte()$paint(ee$Feature(f), 1, 3)
+  
+  # visualize layers
+  pop_log   <- pop2020$add(1)$log()
+  pop_vis   <- pop_log$visualize(min=0, max=6,
+                                 palette=c("#ffffff","#fff7bc","#fec44f","#fe9929","#ec7014","#cc4c02","#993404"))
+  water_vis <- water_mask$visualize(min=0, max=1, palette=c("#69b3ff"))
+  l0_vis    <- outline_country$visualize(min=0, max=1, palette=c("#111111"))
+  l1_vis    <- outline_l1$visualize(min=0, max=1, palette=c("#444444"))
+  sel_vis   <- outline_adm1$visualize(min=0, max=1, palette=c("#ff00aa"))
+  
+  # composite order: population → water → ADM boundaries (country, ADM1s, selected)
+  composite <- pop_vis$blend(water_vis)$blend(l1_vis)$blend(l0_vis)$blend(sel_vis)$clip(aoi)
+  
+  # EE tile URL
+  md <- reticulate::py_to_r(composite$getMapId(list()))
+  tileUrl <- sprintf("https://earthengine.googleapis.com/map/%s/{z}/{x}/{y}?token=%s",
+                     md$mapid, md$token)
+  
+  # bounds for fit
+  bb  <- reticulate::py_to_r(aoi$bounds(1)$coordinates()$getInfo())[[1]]
+  xs  <- vapply(bb, function(p) p[[1]], numeric(1))
+  ys  <- vapply(bb, function(p) p[[2]], numeric(1))
+  xmin <- min(xs); xmax <- max(xs); ymin <- min(ys); ymax <- max(ys)
+  
+  title_html <- sprintf(
+    "<div style='font: 16px/1.2 sans-serif; background:#fff;padding:6px 8px;border-radius:6px;
+      box-shadow:0 1px 3px rgba(0,0,0,.2);'>
+      Water (occ ≥ %d) + log(pop) — %s, %s</div>",
+    as.integer(water_thresh), hit$adm1, hit$adm0
+  )
+  
+  # simple legend
+  leg <- htmltools::HTML(
+    "<div style='background:#fff;padding:6px 8px;border-radius:6px;font:12px sans-serif;
+           box-shadow:0 1px 3px rgba(0,0,0,.2);'>
+       <div><b>Legend</b></div>
+       <div style='margin-top:4px;'><span style='display:inline-block;width:12px;height:12px;background:#69b3ff;margin-right:6px;'></span>Water</div>
+       <div style='margin-top:4px;'>Population (log):</div>
+       <div style='width:140px;height:10px;background:linear-gradient(to right,#ffffff,#fff7bc,#fec44f,#fe9929,#ec7014,#cc4c02,#993404);border:1px solid #ccc;'></div>
+     </div>"
+  )
+  
+  m <- leaflet(options = leafletOptions(minZoom = 2)) |>
+    addProviderTiles("CartoDB.PositronNoLabels") |>      # base without labels
+    addTiles(tileUrl, options = tileOptions(opacity = 0.95), group = "Water + Pop + Admin") |>
+    addProviderTiles("CartoDB.PositronOnlyLabels", group = "Labels") |>
+    addControl(html = title_html, position = "topleft") |>
+    addControl(leg, position = "bottomleft") |>
+    fitBounds(xmin, ymin, xmax, ymax) |>
+    addLayersControl(
+      overlayGroups = c("Water + Pop + Admin", "Labels"),
+      options = layersControlOptions(collapsed = FALSE)
+    )
+  
+  saveWidget(m, outfile, selfcontained = TRUE)
+  message("Saved: ", normalizePath(outfile))
+  invisible(outfile)
+}
+
+# EXAMPLE: tweak to your region of interest
+make_water_pop_html("Bangladesh", "Dhaka", "dhaka_water_pop_admin_labels.html")
+
+
+################################################################
+## Vessels
+################################################################
+
+suppressPackageStartupMessages({
+  library(reticulate)
+  library(leaflet)
+  library(htmlwidgets)
+  library(htmltools)
+})
+
+stopifnot(exists("ee"))  # ee must already be initialized
+
+# ---------- helpers: EE tile layer into leaflet (expects RGB / visualized) ----------
+ee_tile_url <- function(image_rgb) {
+  img <- ee$Image(image_rgb)                     # must already be visualized (RGB)
+  md  <- img$getMapId(list())
+  url <- tryCatch(reticulate::py_to_r(md$tile_fetcher$url_format), error = function(e) NULL)
+  if (is.null(url)) {
+    md_r <- reticulate::py_to_r(md)
+    url  <- sprintf("https://earthengine.googleapis.com/map/%s/{z}/{x}/{y}?token=%s",
+                    md_r$mapid, md_r$token)
+  }
+  url
+}
+
+add_ee_layer <- function(map, image_rgb, name, opacity = 1) {
+  leaflet::addTiles(
+    map,
+    urlTemplate = ee_tile_url(image_rgb),
+    attribution = "Google Earth Engine",
+    options = tileOptions(opacity = opacity),
+    group = name
+  )
+}
+
+# ---------- main builder ----------
+make_vessel_hotspots_map <- function(country = c("Indonesia","Philippines","Vietnam"),
+                                     year = 2019L,
+                                     near_km = 5,
+                                     top_n = 50L,
+                                     html_out = sprintf("vessel_hotspots_%s_%d.html", country[1], year)) {
+  country <- match.arg(country)
+  yy <- as.integer(year)
+  
+  # ---- styles ----
+  vessel_vis <- list(min = 0, max = 5,
+                     palette = c("#000000","#0d0887","#6a00a8","#b12a90","#e16462","#fca636","#f0f921"))
+  water_vis  <- list(min = 0, max = 1, palette = c("#00000000", "#2b8cbe"))
+  
+  # ---- GAUL admin lookups ----
+  gaul0 <- ee$FeatureCollection("FAO/GAUL/2015/level0")
+  gaul2 <- ee$FeatureCollection("FAO/GAUL/2015/level2")
+  if (country == "Vietnam") {
+    fc0    <- gaul0$filter(ee$Filter$eq("ADM0_NAME", "Viet Nam"))
+    admin2 <- gaul2$filter(ee$Filter$eq("ADM0_NAME", "Viet Nam"))
+  } else {
+    fc0    <- gaul0$filter(ee$Filter$eq("ADM0_NAME", country))
+    admin2 <- gaul2$filter(ee$Filter$eq("ADM0_NAME", country))
+  }
+  
+  # ---- AOI / masks ----
+  aoi <- ee$Feature(fc0$first())$geometry()$
+    transform("EPSG:3857", 1)$buffer(as.integer(near_km*2000))$transform("EPSG:4326", 1)
+  
+  gsw <- ee$Image("JRC/GSW1_4/GlobalSurfaceWater")
+  occ <- gsw$select("occurrence")
+  water_thresh <- 10L
+  water_any <- occ$gt(water_thresh)
+  
+  PROJ_M1000  <- ee$Projection("EPSG:3857")$atScale(1000L)
+  dist_to_land_m <- water_any$Not()$reproject(PROJ_M1000)$distance(ee$Kernel$euclidean(1))
+  nearshore_water <- water_any$And(dist_to_land_m$lte(as.integer(near_km*1000)))$selfMask()
+  
+  # ---- GFW (date-only) + diagnostics ----
+  gfw_date_only <- ee$ImageCollection("GFW/GFF/V1/vessel_hours")$
+    filterDate(sprintf("%04d-01-01", yy), sprintf("%04d-12-31", yy))
+  
+  gfw_n_all <- reticulate::py_to_r(gfw_date_only$size()$getInfo())
+  cat(sprintf("GFW images in %d (global): %d\n", yy, gfw_n_all))
+  if (gfw_n_all == 0) {
+    cat("No GFW images available. Open the EE Code Editor, search 'GFW/GFF/V1/vessel_hours', and accept the terms.\n")
+  }
+  
+  # Sum across the year → vhours (handle zero-image case)
+  if (gfw_n_all > 0) {
+    vh <- gfw_date_only$sum()
+    vh1 <- ee$Image(ee$Algorithms$If(
+      vh$bandNames()$size()$gt(1),
+      vh$reduce(ee$Reducer$sum())$rename("vhours"),
+      vh$rename("vhours")
+    ))
+  } else {
+    vh1 <- ee$Image$constant(0)$toFloat()$rename("vhours")  # safe placeholder
+  }
+  
+  # Vessel-hours per km² (safe even if vhours == 0 everywhere)
+  px_km2 <- ee$Image$pixelArea()$divide(1e6)
+  vess   <- vh1$divide(px_km2)$rename("vess_km2")
+  
+  # Diagnostics (rough; skip if gfw_n_all == 0 to avoid wasted work)
+  if (gfw_n_all > 0) {
+    diag <- try({
+      vals <- vh1$reduceRegion(
+        reducer   = ee$Reducer$sum(),
+        geometry  = aoi,
+        scale     = 5000L,
+        maxPixels = 1e13,
+        bestEffort = TRUE,
+        tileScale = 4L
+      )
+      vhours_total <- suppressWarnings(as.numeric(reticulate::py_to_r(vals$get("vhours"))))
+      area_km2 <- suppressWarnings(as.numeric(reticulate::py_to_r(
+        ee$Image$pixelArea()$divide(1e6)$reduceRegion(
+          ee$Reducer$sum(), aoi, scale = 5000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4L
+        )$get("area")
+      )))
+      list(vhours_total = vhours_total, area_km2 = area_km2)
+    }, silent = TRUE)
+    
+    if (!inherits(diag, "try-error") && !is.null(diag$vhours_total)) {
+      cat(sprintf("~Total vessel-hours in AOI (rough): %.2f | AOI area ~ %.0f km^2\n",
+                  diag$vhours_total, diag$area_km2))
+    }
+  }
+  
+  # Focus on nearshore only
+  vess_near <- vess$updateMask(nearshore_water)$clip(aoi)
+  
+  # ---- visualize to RGB BEFORE Leaflet ----
+  admin2_outline_rgb <- ee$Image()$byte()$paint(admin2, 1, 1)$clip(aoi)$visualize(
+    min = 0, max = 1, palette = c("#ffffff")
+  )
+  water_rgb <- water_any$selfMask()$clip(aoi)$visualize(
+    min = water_vis$min, max = water_vis$max, palette = unlist(water_vis$palette)
+  )
+  vessel_rgb <- vess_near$visualize(
+    min = vessel_vis$min, max = vessel_vis$max, palette = unlist(vessel_vis$palette)
+  )
+  
+  # ---- buffer admin-2 for offshore strip & compute hotspots ----
+  admin2_buf <- admin2$map(function(f) {
+    f$setGeometry(
+      ee$Feature(f)$geometry()$
+        transform("EPSG:3857", 1)$buffer(as.integer(near_km*1000))$
+        transform("EPSG:4326", 1)
+    )
+  })
+  
+  stats_fc <- vess_near$reduceRegions(
+    collection = admin2_buf,
+    reducer   = ee$Reducer$mean(),
+    scale     = 10000L,
+    tileScale = 4L
+  )$map(function(f) {
+    f$set("vess_km2", f$get("mean"))$
+      set("adm0", f$get("ADM0_NAME"))$
+      set("adm1", f$get("ADM1_NAME"))$
+      set("adm2", f$get("ADM2_NAME"))$
+      set("lon", ee$Feature(f)$geometry()$centroid(1)$coordinates()$get(0))$
+      set("lat", ee$Feature(f)$geometry()$centroid(1)$coordinates()$get(1))
+  })
+  
+  stats_sorted <- stats_fc$
+    filter(ee$Filter$notNull(list("vess_km2")))$
+    sort("vess_km2", FALSE)
+  
+  top_list <- ee$List(stats_sorted$toList(as.integer(top_n)))
+  top_df <- try({
+    lst <- reticulate::py_to_r(top_list$getInfo())
+    if (length(lst)) {
+      dat <- do.call(rbind, lapply(lst, function(x) {
+        data.frame(
+          adm0 = x$properties$adm0,
+          adm1 = x$properties$adm1,
+          adm2 = x$properties$adm2,
+          vess_km2 = as.numeric(x$properties$vess_km2),
+          lon = as.numeric(x$properties$lon),
+          lat = as.numeric(x$properties$lat),
+          stringsAsFactors = FALSE
+        )
+      }))
+      dat <- dat[is.finite(dat$vess_km2) & !is.na(dat$vess_km2), , drop = FALSE]
+      head(dat, 5) |> print(row.names = FALSE)   # preview top-5
+      dat
+    } else NULL
+  }, silent = TRUE)
+  
+  # ---- build leaflet ----
+  m <- leaflet(options = leafletOptions(minZoom = 2)) |>
+    addProviderTiles("Esri.OceanBasemap", group = "Basemap") |>
+    addProviderTiles("Stamen.TonerLite", group = "Lite") |>
+    addProviderTiles("Stamen.TonerLabels", group = "Labels", options = tileOptions(opacity = 0.9))
+  
+  # Add RGB tiles
+  m <- add_ee_layer(m, vessel_rgb,         name = "Near-shore vessel density", opacity = 0.85)
+  m <- add_ee_layer(m, water_rgb,          name = "Water (GSW)",               opacity = 0.4)
+  m <- add_ee_layer(m, admin2_outline_rgb, name = "Admin-2 boundaries",        opacity = 1.0)
+  
+  if (!inherits(top_df, "try-error") && !is.null(top_df) && nrow(top_df) > 0) {
+    m <- m |>
+      addCircleMarkers(
+        data = top_df,
+        ~lon, ~lat,
+        radius = 5,
+        stroke = TRUE, weight = 1, color = "#ffffff",
+        fillOpacity = 0.9, fillColor = "#e31a1c",
+        label = ~sprintf(
+          "%s / %s / %s<br>Mean vessel hrs per km² (≤%dkm offshore): <b>%0.2f</b>",
+          adm0, adm1, adm2, near_km, vess_km2
+        ) |> lapply(htmltools::HTML),
+        group = "Top hotspots"
+      )
+  }
+  
+  m <- m |>
+    addLayersControl(
+      baseGroups = c("Basemap","Lite"),
+      overlayGroups = c("Near-shore vessel density","Water (GSW)","Admin-2 boundaries","Top hotspots","Labels"),
+      options = layersControlOptions(collapsed = FALSE)
+    ) |>
+    addLegend(
+      position = "bottomright",
+      title = sprintf("Vessel hours / km² (≤%dkm)", near_km),
+      colors = unlist(vessel_vis$palette),
+      labels = c("0", "", "", "", "", "", sprintf("%d+", vessel_vis$max)),
+      opacity = 0.85
+    )
+  
+  # Fit to country bounds
+  b <- ee$Feature(fc0$first())$geometry()$bounds()$getInfo()
+  if (!is.null(b) && !is.null(b$coordinates)) {
+    coords <- b$coordinates[[1]]
+    lngs <- vapply(coords, function(x) x[[1]], numeric(1))
+    lats <- vapply(coords, function(x) x[[2]], numeric(1))
+    m <- m |> fitBounds(min(lngs), min(lats), max(lngs), max(lats))
+  }
+  
+  # Save HTML
+  htmlwidgets::saveWidget(m, file = html_out, selfcontained = TRUE)
+  message("Saved: ", normalizePath(html_out))
+  invisible(m)
+}
+
+# Example
+make_vessel_hotspots_map(country = "Philippines", year = 2019, near_km = 5, top_n = 50)
+
+#########################################################################
+## Vulnerability mapping - schools
+##########################################################################
+
+# ============================================================
+# Schools coverage & walking isochrones (+ water) — R / Leaflet
+# - Place boundary & schools from OSM
+# - Walk network via dodgr
+# - Isochrones merged across ALL schools (5/10/15 min)
+# - Water polygons/lines from OSM
+# ============================================================
+
+suppressPackageStartupMessages({
+  library(sf); library(osmdata); library(dodgr)
+  library(dplyr); library(purrr); library(tibble)
+  library(leaflet); library(units)
+})
+
+# ---------------- Settings ----------------
+PLACE        <- "Addis Ababa, Ethiopia"
+WALK_MIN     <- c(5, 10, 15)       # isochrones (minutes)
+WALK_KMH     <- 4.5                # ~1.25 m/s
+EDGE_BUFFER  <- 25                 # meters used to buffer edges -> polygons
+EXPAND_BBOX  <- 0.05               # grow bbox for network fetch
+MAX_SCHOOLS  <- Inf                # set e.g. 200 if the city has thousands of schools
+
+# ---------------- Helpers ----------------
+meters_per_min <- function(kmh) (kmh * 1000) / 60
+
+# Make a polygon for bbox if only a numeric bbox is returned
+bbox_sf <- function(place) {
+  bb_poly <- try(getbb(place, format_out = "sf_polygon"), silent = TRUE)
+  if (!inherits(bb_poly, "try-error") && !is.null(bb_poly) && nrow(bb_poly) > 0) {
+    st_as_sf(bb_poly)
+  } else {
+    bb_mat <- getbb(place)
+    poly <- rbind(
+      c(bb_mat["y","min"], bb_mat["x","min"]),
+      c(bb_mat["y","min"], bb_mat["x","max"]),
+      c(bb_mat["y","max"], bb_mat["x","max"]),
+      c(bb_mat["y","max"], bb_mat["x","min"]),
+      c(bb_mat["y","min"], bb_mat["x","min"])
+    )
+    sf::st_sf(geometry = sf::st_sfc(sf::st_polygon(list(poly[,2:1]))), crs = 4326)
+  }
+}
+
+# Convert a subset of a dodgr graph to sf LINESTRING quickly
+edges_to_sf <- function(gr_df) {
+  stopifnot(all(c("from_lon","from_lat","to_lon","to_lat") %in% names(gr_df)))
+  geoms <- mapply(
+    function(x1,y1,x2,y2) sf::st_linestring(matrix(c(x1,y1,x2,y2), ncol = 2, byrow = TRUE)),
+    gr_df$from_lon, gr_df$from_lat, gr_df$to_lon, gr_df$to_lat, SIMPLIFY = FALSE
+  )
+  sf::st_sf(gr_df %>% dplyr::select(.data$edge_id), geometry = sf::st_sfc(geoms, crs = 4326))
+}
+
+# Compute minimum network distance (meters) from ANY origin (schools) to all vertices
+min_dist_to_vertices <- function(graph, from_ids, chunk = 50) {
+  v_ids <- dodgr::dodgr_vertices(graph)$id
+  min_d <- setNames(rep(Inf, length(v_ids)), v_ids)
+  if (length(from_ids) == 0) return(min_d)
+  
+  idx <- split(from_ids, ceiling(seq_along(from_ids) / chunk))
+  for (ids in idx) {
+    dmat <- dodgr::dodgr_dists(graph, from = ids, to = NULL) # meters
+    # colwise min across these origins
+    md <- apply(dmat, 2, function(x) suppressWarnings(min(x, na.rm = TRUE)))
+    # merge with running minimums
+    common <- intersect(names(md), names(min_d))
+    min_d[common] <- pmin(min_d[common], md[common])
+  }
+  min_d
+}
+
+# Build merged isochrone polygon from a graph and a named vector of min distances
+iso_poly_from_min_dists <- function(graph, min_dists, limit_m, edge_buffer_m = 25, target_crs = 3857) {
+  d_from <- min_dists[graph$from_id]
+  d_to   <- min_dists[graph$to_id]
+  keep   <- is.finite(d_from) & is.finite(d_to) & pmin(d_from, d_to) <= limit_m
+  subg   <- graph[keep, ]
+  if (!nrow(subg)) return(NULL)
+  
+  sf_lines <- edges_to_sf(subg)
+  sf_lines <- sf::st_transform(sf_lines, target_crs)
+  poly <- sf_lines %>%
+    sf::st_buffer(edge_buffer_m) %>%
+    sf::st_union() %>%
+    sf::st_make_valid()
+  poly
+}
+
+# ---------------- Boundary & Network ----------------
+boundary <- bbox_sf(PLACE) %>% dplyr::slice(1)
+# Walking street network (lon/lat), slightly expanded bbox for completeness
+net <- dodgr::dodgr_streetnet(boundary, expand = EXPAND_BBOX, quiet = TRUE)
+graph <- dodgr::weight_streetnet(net, wt_profile = "foot")
+graph <- dodgr::contract_graph(graph) # faster routing; keep contracted
+
+# ---------------- Schools from OSM ----------------
+q_sch <- osmdata::opq(bbox = st_bbox(boundary)) |>
+  osmdata::add_osm_feature(key = "amenity", value = "school") |>
+  osmdata::osmdata_sf()
+
+# Keep points + centroids of (multi)polygons
+pts   <- q_sch$osm_points
+polys <- dplyr::bind_rows(q_sch$osm_polygons, q_sch$osm_multipolygons)
+if (!is.null(polys) && nrow(polys) > 0) {
+  polys <- sf::st_centroid(polys)
+}
+schools <- dplyr::bind_rows(pts, polys) |>
+  dplyr::distinct(osm_id, .keep_all = TRUE) |>
+  dplyr::filter(!sf::st_is_empty(geometry)) |>
+  sf::st_as_sf() |>
+  dplyr::mutate(name = dplyr::coalesce(name, "")) |>
+  dplyr::select(osm_id, name, geometry)
+
+# Optionally limit to avoid huge computations
+if (is.finite(MAX_SCHOOLS) && nrow(schools) > MAX_SCHOOLS) {
+  schools <- schools %>% dplyr::slice(1:MAX_SCHOOLS)
+}
+
+if (!nrow(schools)) stop("No schools found—try a different place or widen the area.")
+
+# Map schools to nearest graph vertices
+xy <- sf::st_coordinates(sf::st_transform(schools, 4326))
+from_ids <- dodgr::match_pts_to_graph(graph, xy)
+
+# ---------------- Water from OSM ----------------
+water_q <- opq(bbox = st_bbox(boundary)) |>
+  add_osm_feature(key = "natural", value = "water") |>
+  add_osm_feature(key = "waterway", value = c("riverbank","river","stream","canal"), value_exact = FALSE, match_case = FALSE)
+water_osm <- osmdata_sf(water_q)
+
+water_poly <- dplyr::bind_rows(
+  water_osm$osm_polygons %>% dplyr::mutate(src="poly"),
+  water_osm$osm_multipolygons %>% dplyr::mutate(src="multipoly")
+) %>% suppressWarnings()
+if (!is.null(water_poly) && nrow(water_poly) > 0) {
+  water_poly <- water_poly %>% dplyr::select(geometry)
+} else {
+  water_poly <- sf::st_sf(geometry = sf::st_sfc(), crs = 4326)
+}
+
+water_line <- dplyr::bind_rows(
+  water_osm$osm_lines %>% dplyr::mutate(src="line")
+) %>% suppressWarnings()
+if (!is.null(water_line) && nrow(water_line) > 0) {
+  water_line <- water_line %>% dplyr::select(geometry)
+} else {
+  water_line <- sf::st_sf(geometry = sf::st_sfc(), crs = 4326)
+}
+
+# ---------------- Isochrones (merged across ALL schools) ----------------
+# Min distance to nearest school for every vertex
+min_d <- min_dist_to_vertices(graph, from_ids, chunk = 50) # meters
+dlims <- setNames(WALK_MIN * meters_per_min(WALK_KMH), paste0(WALK_MIN, "min"))
+
+# Build polygons per threshold (largest first to layer underneath)
+iso_list <- lapply(sort(dlims, decreasing = TRUE), function(m) {
+  iso <- iso_poly_from_min_dists(graph, min_d, limit_m = m, edge_buffer_m = EDGE_BUFFER, target_crs = 3857)
+  if (is.null(iso) || length(iso) == 0) return(NULL)
+  sf::st_sf(minutes = as.numeric(names(dlims)[which(dlims == m)] |> sub("min","")), geometry = iso) |>
+    sf::st_transform(4326)
+})
+iso_list <- iso_list[!vapply(iso_list, is.null, logical(1))]
+iso_merged <- if (length(iso_list)) do.call(rbind, iso_list) else sf::st_sf(minutes = integer(), geometry = sf::st_sfc(crs = 4326))
+
+# ---------------- Interactive map ----------------
+cent <- sf::st_centroid(sf::st_transform(boundary, 4326))
+center_xy <- sf::st_coordinates(cent)[1,]
+
+pal <- colorFactor(
+  palette = c("#3182bd", "#6baed6", "#9ecae1"),   # 15, 10, 5
+  domain  = sort(unique(iso_merged$minutes), decreasing = TRUE)
+)
+
+m <- leaflet(options = leafletOptions(preferCanvas = TRUE)) |>
+  addProviderTiles(providers$CartoDB.Positron) |>
+  setView(lng = center_xy[1], lat = center_xy[2], zoom = 12)
+
+# Isochrones (largest first)
+if (nrow(iso_merged)) {
+  for (mins in sort(unique(iso_merged$minutes), decreasing = TRUE)) {
+    g <- iso_merged %>% dplyr::filter(.data$minutes == mins)
+    m <- m |>
+      addPolygons(
+        data = g,
+        fillColor = pal(mins), color = pal(mins),
+        weight = 1, fillOpacity = 0.25,
+        group = paste0(mins, " min walk"),
+        label = ~paste0(mins, " min walk")
+      )
+  }
+}
+
+# Water polygons
+if (nrow(water_poly)) {
+  m <- m |>
+    addPolygons(
+      data = water_poly,
+      fillColor = "#76bde6", color = "#76bde6",
+      weight = 1, fillOpacity = 0.5,
+      group = "Water (polygons)"
+    )
+}
+
+# Water lines (rivers/streams)
+if (nrow(water_line)) {
+  m <- m |>
+    addPolylines(
+      data = water_line,
+      color = "#2b8cbe", weight = 2, opacity = 0.9,
+      group = "Water (rivers/streams)"
+    )
+}
+
+# Boundary
+m <- m |> addPolylines(data = sf::st_cast(sf::st_boundary(boundary), "MULTILINESTRING"),
+                       color = "#444444", weight = 1, group = "Boundary")
+
+# Schools
+if (nrow(schools)) {
+  m <- m |>
+    addCircleMarkers(
+      data = sf::st_transform(schools, 4326),
+      radius = 4, color = "#d95f0e", weight = 1, fillOpacity = 0.9,
+      label = ~ifelse(nchar(name) > 0, name, "School"),
+      group = "Schools"
+    )
+}
+
+m <- m |> addLayersControl(
+  overlayGroups = c(paste0(sort(unique(iso_merged$minutes), decreasing = TRUE), " min walk"),
+                    "Water (polygons)", "Water (rivers/streams)", "Schools", "Boundary"),
+  options = layersControlOptions(collapsed = FALSE)
+)
+
+m
+
+
+##########################################################################
+## Mapping exposure
+##########################################################################
+
+
+
+##########################################################################
+## Predicting risk
+##########################################################################
+
+
+
+##########################################################################
+## Neighbourhood exposure
+##########################################################################
+
+
+##########################################################################
+## Planning intervention (i.e. Identifying all residences within 500m of water)
+##########################################################################
+
+##########################################################################
+## Planning intervention (identifying at risk areas)
+##########################################################################
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 #########################
 # 3) EE features (builders) — per-variable, per-region, per-year
 #########################
@@ -671,260 +1925,328 @@ launch_all_vars_all_regions_years <- function(years,
   invisible(all_tasks)
 }
 
+
 ############################################################
 ## QC RUNNER — one ADM1 × one year × all variables
-## - sums counts at native resolution (no reproject for counts)
-## - uses raw region geometry for reduceRegion
-## - uses EPSG:3857 meter buffer AOI for clip/filterBounds
+## - raw region geometry for reduceRegion
+## - EPSG:3857 buffer AOI for clip/filterBounds
+## - WorldPop @ 100 m; GHSL built_surface = m² per native cell (100 m in multi-epoch series)
+## - Ships hardened to return zeros when empty; adds gfw_eval_failed flag
+## - Means computed at dataset-native-ish scales (no coarse coarsen)
 ############################################################
 
 stopifnot(exists("ee"), exists("regions_fc"))
+suppressPackageStartupMessages({ library(dplyr); library(tibble) })
 
-# --- constants / projections ---
-WATER_THRESH     <- 10L
-PROJ_SUM  <- ee$Projection("EPSG:4326")$atScale(5000L)     # ~5 km (areas/shoreline)
-PROJ_MEAN <- ee$Projection("EPSG:4326")$atScale(50000L)    # ~50 km (means)
-PROJ_M500 <- ee$Projection("EPSG:3857")$atScale(500L)      # ~500 m (near-water mask)
+# ---------------- constants / projections ----------------
+WATER_THRESH <- 10L
+PROJ_M500    <- ee$Projection("EPSG:3857")$atScale(500L)      # for near-water distance
+PROJ_M1000   <- ee$Projection("EPSG:3857")$atScale(1000L)
+PROJ_M10000  <- ee$Projection("EPSG:3857")$atScale(10000L)    # ships / ERA typical
+PROJ_M5000   <- ee$Projection("EPSG:3857")$atScale(5000L)     # shoreline area (optional)
 
-# --- helpers ---
-coarsen_mean <- function(img, proj) {
-  img$setDefaultProjection(proj)$reduceResolution(
-    reducer = ee$Reducer$mean(), bestEffort = TRUE, maxPixels = 65535L
-  )$reproject(proj)
-}
+# ---------------- helpers ----------------
 .ee_num <- function(x) {
   val <- tryCatch(reticulate::py_to_r(ee$Number(x)$getInfo()), error = function(e) NA_real_)
   if (is.null(val) || length(val) == 0) return(NA_real_)
   suppressWarnings(as.numeric(val))
 }
-
-# Raw region geometry for reduceRegion
 region_geom <- function(adm1_code) {
   ee$Feature(regions_fc$filter(ee$Filter$eq("adm1_code", adm1_code))$first())$geometry()
 }
-
-# AOI in meters (EPSG:3857) for clip/filterBounds
 region_aoi <- function(adm1_code, buffer_m = 50000L) {
   g_raw <- region_geom(adm1_code)
   g_raw$transform("EPSG:3857", 1)$buffer(as.integer(buffer_m))$transform("EPSG:4326", 1)
 }
+pick_one_adm1 <- function() {
+  v <- as.character(reticulate::py_to_r(regions_fc$aggregate_array("adm1_code")$getInfo()))
+  if (!length(v)) stop("No ADM1 codes in regions_fc"); v[1]
+}
 
-# --- datasets (idempotent) ---
+# ---------------- datasets ----------------
 gsw    <- ee$Image("JRC/GSW1_4/GlobalSurfaceWater")
-occ    <- gsw$select("occurrence")
-sea    <- gsw$select("seasonality")
-wpop   <- ee$ImageCollection("WorldPop/GP/100m/pop")
-era5   <- ee$ImageCollection("ECMWF/ERA5_LAND/HOURLY")
-chirps <- ee$ImageCollection("UCSB-CHG/CHIRPS/DAILY")
-viirs  <- ee$ImageCollection("NOAA/VIIRS/DNB/MONTHLY_V1/VCMSLCFG")
+occ    <- gsw$select("occurrence")   # 0..100, native (~30 m)
+sea    <- gsw$select("seasonality")  # 0..12
+wpop   <- ee$ImageCollection("WorldPop/GP/100m/pop") # native ~100 m
+era5   <- ee$ImageCollection("ECMWF/ERA5_LAND/HOURLY")  # native ~9 km
+chirps <- ee$ImageCollection("UCSB-CHG/CHIRPS/DAILY")   # native ~5 km
+viirs  <- ee$ImageCollection("NOAA/VIIRS/DNB/MONTHLY_V1/VCMSLCFG") # ~500 m
 dmsp   <- ee$ImageCollection("NOAA/DMSP-OLS/NIGHTTIME_LIGHTS")
 
 GFW_COLLECTION_ID <- "GFW/GFF/V1/vessel_hours"
-INCLUDE_VESSELS <- TRUE
-INCLUDE_SAR     <- FALSE
+INCLUDE_VESSELS   <- TRUE
+INCLUDE_SAR       <- FALSE
 
-# --- year-specific builders (sum-preserving for counts) ---
+# ---------------- year-specific builders ----------------
 .snap_to_ghsl5 <- function(y) max(min(round(as.integer(y)/5)*5, 2030L), 1975L)
 
-# WorldPop: native 100 m (no reproject for counts)
+# WorldPop @ native 100 m (no reproject), clip only
 pop_native_for_year <- function(y, aoi) {
-  y_pop <- min(max(as.integer(y), 2000L), 2020L)
+  y <- as.integer(y); y_pop <- min(max(y, 2000L), 2020L)
   wpop$filterDate(sprintf("%d-01-01", y_pop), sprintf("%d-12-31", y_pop))$
     mosaic()$toFloat()$clip(aoi)$rename("pop_nat")
 }
 
-# GHSL: native m² (sum m² then /1e6 to km²)
-built_m2_native_for_year <- function(y, aoi) {
+# GHSL built_surface (m² per native 100 m cell for the multi-epoch series)
+ghsl_m2_for_year <- function(y, aoi) {
   y5 <- .snap_to_ghsl5(y)
   ee$Image(sprintf("JRC/GHSL/P2023A/GHS_BUILT_S/%d", y5))$
-    select("built_surface")$toFloat()$clip(aoi)$rename("built_m2")
+    select("built_surface")$toFloat()$clip(aoi)  # m² per native px
 }
 
+# ERA5 LAND: build bands, keep native-ish (no coarse coarsen)
 era_bands_for_year <- function(y) {
   era_y <- era5$
     filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$
     filter(ee$Filter$calendarRange(12L, 12L, "hour"))$
-    select(c("temperature_2m", "u_component_of_wind_10m", "v_component_of_wind_10m"))$
-    map(function(img) {
+    select(c("temperature_2m","u_component_of_wind_10m","v_component_of_wind_10m"))$
+    map(function(img){
       t <- img$select("temperature_2m")$subtract(273.15)$rename("t_mean_c")
-      w <- img$select("u_component_of_wind_10m")$hypot(img$select("v_component_of_wind_10m"))$rename("wind10m")
+      w <- img$select("u_component_of_wind_10m")$
+        hypot(img$select("v_component_of_wind_10m"))$rename("wind10m")
       t$addBands(w)
     })
-  tmean  <- coarsen_mean(era_y$select("t_mean_c")$mean(), PROJ_MEAN)
-  hot30  <- coarsen_mean(era_y$select("t_mean_c")$map(function(i) i$gte(30))$sum()$rename("hot_days_ge30"), PROJ_MEAN)
-  wind95 <- coarsen_mean(era_y$select("wind10m")$reduce(ee$Reducer$percentile(list(95)))$rename("wind10m_p95"), PROJ_MEAN)
+  tmean  <- era_y$select("t_mean_c")$mean()                            # °C
+  hot30  <- era_y$select("t_mean_c")$map(function(i) i$gte(30))$sum()$
+    toFloat()$rename("hot_days_ge30")
+  wind95 <- era_y$select("wind10m")$reduce(ee$Reducer$percentile(list(95)))$
+    toFloat()$rename("wind10m_p95")
   tmean$addBands(hot30)$addBands(wind95)
 }
 
+# Precip: CHIRPS yearly total (mm), native-ish
 precip_for_year <- function(y) {
-  prc <- chirps$filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$sum()$rename("prcp")
-  coarsen_mean(prc, PROJ_MEAN)
+  chirps$filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$
+    sum()$toFloat()$rename("prcp")
 }
 
+# Night lights: prefer VIIRS, else DMSP
 nl_image_for_year <- function(y) {
   viirs_y <- viirs$filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$select("avg_rad")
-  nl_viirs <- coarsen_mean(viirs_y$mean()$rename("nl"), PROJ_MEAN)
+  nl_viirs <- viirs_y$mean()$toFloat()$rename("nl")
   y_dmsp   <- min(max(as.integer(y), 2000L), 2013L)
   dmsp_y   <- dmsp$filter(ee$Filter$eq("year", y_dmsp))$select("stable_lights")
-  nl_dmsp  <- coarsen_mean(dmsp_y$mosaic()$toFloat()$rename("nl"), PROJ_MEAN)
+  nl_dmsp  <- dmsp_y$mosaic()$toFloat()$rename("nl")
   ee$Image(ee$Algorithms$If(
     viirs_y$size()$gt(0), nl_viirs,
-    ee$Algorithms$If(dmsp_y$size()$gt(0), nl_dmsp,
-                     ee$Image$constant(0)$updateMask(ee$Image$constant(0))$rename("nl")$reproject(PROJ_MEAN)
-    )
+    ee$Algorithms$If(dmsp_y$size()$gt(0), nl_dmsp, ee$Image$constant(0)$rename("nl"))
   ))
 }
 
+# Ships: hardened to return zeros when collection empty or evaluation blocked; adds gfw_eval_failed band
+# Ships: hardened to return zeros; FIXED the size==0 branch band rename bug
 vessels_img_for_year <- function(y, aoi) {
-  if (!INCLUDE_VESSELS) {
-    return(ee$Image$constant(0)$updateMask(ee$Image$constant(0))$rename("vess_km2")$reproject(PROJ_MEAN))
+  proj <- PROJ_M10000
+  
+  # helper to build 3 zero bands + flag
+  zero_triplet <- function() {
+    ee$Image$constant(list(0, 0, 0))$toFloat()$
+      rename(c("vess_km2","gfw_imgs","vhours_sum"))$reproject(proj)
   }
+  flag_img <- function(v) ee$Image$constant(v)$toFloat()$rename("gfw_eval_failed")$reproject(proj)
+  
+  if (!INCLUDE_VESSELS) {
+    return(zero_triplet()$addBands(flag_img(0)))
+  }
+  
   gfw <- ee$ImageCollection(GFW_COLLECTION_ID)$
     filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$
     filterBounds(aoi)
-  ee$Image(ee$Algorithms$If(
-    gfw$size()$gt(0),
-    {
-      vh   <- gfw$sum()$reproject(PROJ_MEAN)
-      vh1  <- ee$Image(ee$Algorithms$If(vh$bandNames()$size()$gt(1),
-                                        vh$reduce(ee$Reducer$sum())$rename("vhs"), vh$rename("vhs")))
-      pxk2 <- ee$Image$pixelArea()$divide(1e6)$reproject(PROJ_MEAN)
-      vh1$divide(pxk2)$rename("vess_km2")
-    },
-    ee$Image$constant(0)$updateMask(ee$Image$constant(0))$rename("vess_km2")$reproject(PROJ_MEAN)
+  
+  # Robust client-side size/evaluation check
+  gfw_n <- suppressWarnings(tryCatch(
+    reticulate::py_to_r(gfw$size()$getInfo()), error = function(e) NA_integer_
   ))
+  
+  if (is.na(gfw_n)) {
+    # Evaluation failed (e.g., permissions/TOU) → zeros with flag = 1
+    return(zero_triplet()$addBands(flag_img(1)))
+  }
+  if (gfw_n == 0) {
+    # Truly empty over AOI → zeros with flag = 0
+    return(zero_triplet()$addBands(flag_img(0)))
+  }
+  
+  # Aggregate when images exist
+  vh   <- gfw$sum()$unmask(0)$reproject(proj)     # vessel_hours (possibly multi-band)
+  vh1  <- ee$Image(ee$Algorithms$If(
+    vh$bandNames()$size()$gt(1),
+    vh$reduce(ee$Reducer$sum())$rename("vhours"),
+    vh$rename("vhours")))$reproject(proj)
+  pxk2 <- ee$Image$pixelArea()$divide(1e6)$reproject(proj)   # km²
+  vess <- vh1$divide(pxk2)$rename("vess_km2")$unmask(0)$reproject(proj)
+  imgs <- ee$Image$constant(gfw_n)$toFloat()$rename("gfw_imgs")$reproject(proj)
+  
+  vess$addBands(imgs)$addBands(vh1$rename("vhours_sum"))$
+    addBands(flag_img(0))$unmask(0)$reproject(proj)
 }
 
 sar_ship_idx_for_year <- function(y, aoi) {
-  ee$Image$constant(0)$updateMask(ee$Image$constant(0))$rename("sar_ship")$reproject(PROJ_MEAN)  # disabled
+  if (!INCLUDE_SAR) return(ee$Image$constant(0)$rename("sar_ship")$reproject(PROJ_M10000))
+  # TODO: add SAR signal when available; keep reprojected to meters
 }
 
-# Wealth (RWI) — time-invariant; NA by default
+# Wealth (RWI) — time-invariant; default to NA (masked) unless asset provided
 RWI_IMAGE_ASSET <- NULL
 wealth_img_base <- if (is.null(RWI_IMAGE_ASSET) || !nzchar(RWI_IMAGE_ASSET)) {
-  ee$Image$constant(0)$updateMask(ee$Image$constant(0))$rename("wealth")$reproject(PROJ_MEAN)
+  ee$Image$constant(0)$updateMask(ee$Image$constant(0))$rename("wealth")
 } else {
-  ee$Image(RWI_IMAGE_ASSET)$toFloat()$rename("wealth")$reproject(PROJ_MEAN)
+  ee$Image(RWI_IMAGE_ASSET)$toFloat()$rename("wealth")
 }
 
-# ---- main QC function (prints one-row tibble) ----
-run_qc_one_region_all_vars <- function(
-    y = 2021L,
-    adm1_code = {
-      v <- as.character(reticulate::py_to_r(regions_fc$aggregate_array("adm1_code")$getInfo()))
-      v[1]
-    }
-) {
-  # identities & geoms
-  f0   <- ee$Feature(regions_fc$filter(ee$Filter$eq("adm1_code", adm1_code))$first())
-  a0   <- reticulate::py_to_r(f0$get("adm0_name")$getInfo())
-  a1   <- reticulate::py_to_r(f0$get("adm1_name")$getInfo())
-  geom <- region_geom(adm1_code)                        # raw polygon for reduceRegion
-  aoi  <- region_aoi(adm1_code, buffer_m = 50000L)      # 50 km AOI for clip/filterBounds
-  
-  # 5 km water & shoreline
-  area_km2_img <- ee$Image$pixelArea()$divide(1e6)$reproject(PROJ_SUM)$setDefaultProjection(PROJ_SUM)
-  water_any_5  <- coarsen_mean(occ, PROJ_SUM)$gt(WATER_THRESH)
-  water_perm_5 <- coarsen_mean(sea, PROJ_SUM)$eq(12)
-  water_any_km2_img  <- water_any_5$multiply(area_km2_img)$rename("water_any_km2")
-  water_perm_km2_img <- water_perm_5$multiply(area_km2_img)$rename("water_perm_km2")
-  shoreline_km_img <- ee$Algorithms$CannyEdgeDetector(water_any_5$selfMask()$toUint8(), 0.7, 1)$
-    focal_max(1)$gt(0)$
-    multiply(ee$Image$pixelArea()$sqrt()$reproject(PROJ_SUM))$
+# ---------------- shoreline-based coastal picker ----------------
+pick_coastal_adm1 <- function(threshold_km = 10) {
+  codes <- as.character(reticulate::py_to_r(regions_fc$aggregate_array("adm1_code")$getInfo()))
+  water_mask <- occ$gt(WATER_THRESH)$selfMask()
+  shoreline_km_img <- ee$Algorithms$CannyEdgeDetector(
+    water_mask$toUint8(), 0.7, 1
+  )$focal_max(1)$gt(0)$
+    multiply(ee$Image$pixelArea()$sqrt())$
     divide(1000)$rename("shoreline_km")
+  best_code <- codes[1]; best_val <- -Inf
+  for (ac in codes) {
+    geom <- region_geom(ac)
+    val <- .ee_num(shoreline_km_img$reduceRegion(
+      ee$Reducer$sum(), geom, scale = 30L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
+    )$get("shoreline_km"))
+    if (!is.na(val) && val > threshold_km) return(ac)
+    if (!is.na(val) && val > best_val) { best_val <- val; best_code <- ac }
+  }
+  best_code
+}
+
+# ---------------- main QC function ----------------
+# ---------------- main QC function (fixed SAR handling) ----------------
+run_qc_one_region_all_vars <- function(y = 2021L, adm1_code = pick_one_adm1()) {
   
-  # 500 m near-water mask (only for selection, not for counting resample)
-  any_500  <- coarsen_mean(occ, PROJ_M500)$clip(aoi)$reproject(PROJ_M500)$gt(WATER_THRESH)
-  dist_500 <- any_500$distance(ee$Kernel$euclidean(1))
-  m500     <- dist_500$lte(800L)
+  # identities
+  f0 <- ee$Feature(regions_fc$filter(ee$Filter$eq("adm1_code", adm1_code))$first())
+  a0 <- reticulate::py_to_r(f0$get("adm0_name")$getInfo())
+  a1 <- reticulate::py_to_r(f0$get("adm1_name")$getInfo())
   
-  # Population & built at native resolutions (AOI-clipped)
-  pop_nat <- pop_native_for_year(y, aoi)           # band: pop_nat (100 m)
-  ghsl_m2 <- built_m2_native_for_year(y, aoi)      # band: built_m2 (m²)
+  geom <- region_geom(adm1_code)
+  aoi  <- region_aoi(adm1_code, buffer_m = 50000L)
   
-  # Near-water masked versions (still at native source resolution)
+  # near-water mask built in meters (TRUE 500 m buffer)
+  any_m <- occ$gt(WATER_THRESH)$reproject(PROJ_M500)  # water occurrence binary in meters
+  dist_m <- any_m$distance(ee$Kernel$euclidean(1))
+  m500   <- dist_m$lte(500L)
+  
+  # population (100 m native) and built (GHSL m² native)
+  pop_nat <- pop_native_for_year(y, aoi)           # band: pop_nat
+  ghsl_m2 <- ghsl_m2_for_year(y, aoi)              # band: built_surface (m²)
+  scale_ghsl <- as.integer(round(reticulate::py_to_r(
+    ghsl_m2$projection()$nominalScale()$getInfo()
+  )))
+  
+  # near-water images
   pop_n500_i    <- pop_nat$updateMask(m500)$rename("pop_n500")
   built_n500_m2 <- ghsl_m2$updateMask(m500)$rename("built_m2_n500")
   
-  # Preferred native scales for reduction
-  scale_pop   <- 100L  # WorldPop GP = 100 m
-  scale_built <- 30L   # GHSL ~10–30 m; 30 m is a good cost/accuracy tradeoff
+  # ===== sums =====
+  # area (precise): sum pixelArea (km²) at 100 m
+  area_km2 <- .ee_num(ee$Image$pixelArea()$divide(1e6)$reduceRegion(
+    ee$Reducer$sum(), geom, scale = 100L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
+  )$get("area"))
   
-  # Sums at native scales (sum-preserving)
-  area_km2  <- .ee_num(ee$Image$pixelArea()$divide(1e6)$reduceRegion(
-    ee$Reducer$sum(), geom, 5000L, maxPixels = 1e13)$get("area"))
-  
+  # population totals at 100 m
   pop_total <- .ee_num(pop_nat$unmask(0)$reduceRegion(
-    ee$Reducer$sum(), geom, scale_pop, maxPixels = 1e13)$get("pop_nat"))
+    ee$Reducer$sum(), geom, scale = 100L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
+  )$get("pop_nat"))
+  pop_n500 <- .ee_num(pop_n500_i$unmask(0)$reduceRegion(
+    ee$Reducer$sum(), geom, scale = 100L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
+  )$get("pop_n500"))
   
-  built_m2  <- .ee_num(ghsl_m2$unmask(0)$reduceRegion(
-    ee$Reducer$sum(), geom, scale_built, maxPixels = 1e13)$get("built_m2"))
+  # built totals: sum m² at GHSL's native scale, then to km²
+  built_m2 <- .ee_num(ghsl_m2$unmask(0)$reduceRegion(
+    ee$Reducer$sum(), geom, scale = scale_ghsl, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
+  )$get("built_surface"))
   built_km2 <- if (is.na(built_m2)) NA_real_ else built_m2 / 1e6
   
-  pop_n500 <- .ee_num(pop_n500_i$unmask(0)$reduceRegion(
-    ee$Reducer$sum(), geom, scale_pop, maxPixels = 1e13)$get("pop_n500"))
-  
   built_n500_m2_sum <- .ee_num(built_n500_m2$unmask(0)$reduceRegion(
-    ee$Reducer$sum(), geom, scale_built, maxPixels = 1e13)$get("built_m2_n500"))
+    ee$Reducer$sum(), geom, scale = scale_ghsl, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
+  )$get("built_m2_n500"))
   built_n500 <- if (is.na(built_n500_m2_sum)) NA_real_ else built_n500_m2_sum / 1e6
   
-  # Flood-exposed population (FABDEM <5 m & within 500 m of water)
+  # water area (native ~30 m) & shoreline length (native)
+  water_any_km2_img  <- occ$gt(WATER_THRESH)$selfMask()$
+    multiply(ee$Image$pixelArea()$divide(1e6))$rename("water_any_km2")
+  water_perm_km2_img <- sea$eq(12)$selfMask()$
+    multiply(ee$Image$pixelArea()$divide(1e6))$rename("water_perm_km2")
+  shoreline_km_img <- ee$Algorithms$CannyEdgeDetector(
+    occ$gt(WATER_THRESH)$selfMask()$toUint8(), 0.7, 1
+  )$focal_max(1)$gt(0)$
+    multiply(ee$Image$pixelArea()$sqrt())$
+    divide(1000)$rename("shoreline_km")
+  
+  wat_any <- .ee_num(water_any_km2_img$reduceRegion(
+    ee$Reducer$sum(), geom, scale = 30L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
+  )$get("water_any_km2"))
+  wat_perm <- .ee_num(water_perm_km2_img$reduceRegion(
+    ee$Reducer$sum(), geom, scale = 30L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
+  )$get("water_perm_km2"))
+  shore_km <- .ee_num(shoreline_km_img$reduceRegion(
+    ee$Reducer$sum(), geom, scale = 30L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
+  )$get("shoreline_km"))
+  
+  # flood-exposed pop: FABDEM <5 m & within 500 m of water (pop @ 100 m)
   fab <- ee$ImageCollection("projects/sat-io/open-datasets/FABDEM")$select("b1")$mosaic()$clip(aoi)
-  flood_mask <- fab$lt(5)$And(dist_500$lte(500))$selfMask()
+  flood_mask <- fab$lt(5)$And(dist_m$lte(500))$selfMask()
   pop_flood <- .ee_num(pop_nat$updateMask(flood_mask)$unmask(0)$reduceRegion(
-    ee$Reducer$sum(), geom, scale_pop, maxPixels = 1e13)$get("pop_nat"))
+    ee$Reducer$sum(), geom, scale = 100L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
+  )$get("pop_nat"))
   
-  # Water area & shoreline (5 km)
-  wat_any  <- .ee_num(water_any_km2_img$unmask(0)$reduceRegion(
-    ee$Reducer$sum(), geom, 5000L, maxPixels = 1e13)$get("water_any_km2"))
-  wat_perm <- .ee_num(water_perm_km2_img$unmask(0)$reduceRegion(
-    ee$Reducer$sum(), geom, 5000L, maxPixels = 1e13)$get("water_perm_km2"))
-  shore_km <- .ee_num(shoreline_km_img$unmask(0)$reduceRegion(
-    ee$Reducer$sum(), geom, 5000L, maxPixels = 1e13)$get("shoreline_km"))
-  
-  # Means (50 km)
+  # ===== means (dataset-native scales) =====
   era_img  <- era_bands_for_year(y)
   prcp_img <- precip_for_year(y)
   nl_img   <- nl_image_for_year(y)
+  ship_img <- vessels_img_for_year(y, aoi)         # reprojected to meters (10 km)
+  rwi_n500_img <- wealth_img_base$updateMask(m500) # NA by default unless asset
   
-  vess_img <- {
-    if (!INCLUDE_VESSELS) ee$Image$constant(0)$updateMask(ee$Image$constant(0))$rename("vess_km2")$reproject(PROJ_MEAN)
-    else {
-      gfw <- ee$ImageCollection(GFW_COLLECTION_ID)$filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$filterBounds(aoi)
-      ee$Image(ee$Algorithms$If(
-        gfw$size()$gt(0),
-        {
-          vh   <- gfw$sum()$reproject(PROJ_MEAN)
-          vh1  <- ee$Image(ee$Algorithms$If(vh$bandNames()$size()$gt(1),
-                                            vh$reduce(ee$Reducer$sum())$rename("vhs"), vh$rename("vhs")))
-          pxk2 <- ee$Image$pixelArea()$divide(1e6)$reproject(PROJ_MEAN)
-          vh1$divide(pxk2)$rename("vess_km2")
-        },
-        ee$Image$constant(0)$updateMask(ee$Image$constant(0))$rename("vess_km2")$reproject(PROJ_MEAN)
-      ))
-    }
+  # SAR: default to 0 unless INCLUDE_SAR
+  sar_ship <- 0
+  if (isTRUE(INCLUDE_SAR)) {
+    sar_img  <- sar_ship_idx_for_year(y, aoi)
+    sar_ship <- .ee_num(sar_img$reduceRegion(
+      ee$Reducer$mean(), geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
+    )$get("sar_ship"))
+    if (is.na(sar_ship)) sar_ship <- 0
   }
-  sar_img  <- if (!INCLUDE_SAR) ee$Image$constant(0)$updateMask(ee$Image$constant(0))$rename("sar_ship")$reproject(PROJ_MEAN) else sar_ship_idx_for_year(y, aoi)
   
-  rwi_n500_img <- coarsen_mean(wealth_img_base$updateMask(m500), PROJ_MEAN)$rename("rwi_n500")
+  tmean    <- .ee_num(era_img$reduceRegion(ee$Reducer$mean(), geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4)$get("t_mean_c"))
+  hot30    <- .ee_num(era_img$reduceRegion(ee$Reducer$mean(), geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4)$get("hot_days_ge30"))
+  wind_p95 <- .ee_num(era_img$reduceRegion(ee$Reducer$mean(), geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4)$get("wind10m_p95"))
+  prcp     <- .ee_num(prcp_img$reduceRegion(ee$Reducer$mean(), geom, scale = 5000L,  maxPixels = 1e13, bestEffort = TRUE, tileScale = 4)$get("prcp"))
+  nl       <- .ee_num(nl_img$reduceRegion(ee$Reducer$mean(),  geom, scale = 500L,   maxPixels = 1e13, bestEffort = TRUE, tileScale = 4)$get("nl"))
+  rwi_n500 <- .ee_num(rwi_n500_img$reduceRegion(ee$Reducer$mean(), geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4)$get("wealth"))
   
-  tmean    <- .ee_num(era_img$reduceRegion(ee$Reducer$mean(), geom, 50000L, maxPixels = 1e13)$get("t_mean_c"))
-  hot30    <- .ee_num(era_img$reduceRegion(ee$Reducer$mean(), geom, 50000L, maxPixels = 1e13)$get("hot_days_ge30"))
-  wind_p95 <- .ee_num(era_img$reduceRegion(ee$Reducer$mean(), geom, 50000L, maxPixels = 1e13)$get("wind10m_p95"))
-  prcp     <- .ee_num(prcp_img$reduceRegion(ee$Reducer$mean(), geom, 50000L, maxPixels = 1e13)$get("prcp"))
-  nl       <- .ee_num(nl_img$reduceRegion(ee$Reducer$mean(),  geom, 50000L, maxPixels = 1e13)$get("nl"))
-  rwi_n500 <- .ee_num(rwi_n500_img$reduceRegion(ee$Reducer$mean(), geom, 50000L, maxPixels = 1e13)$get("rwi_n500"))
-  vess_km2 <- .ee_num(vess_img$reduceRegion(ee$Reducer$mean(), geom, 50000L, maxPixels = 1e13)$get("vess_km2"))
-  sar_ship <- .ee_num(sar_img$reduceRegion(ee$Reducer$mean(),  geom, 50000L, maxPixels = 1e13)$get("sar_ship"))
+  vess_km2 <- .ee_num(ship_img$select("vess_km2")$reduceRegion(
+    ee$Reducer$mean(), geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
+  )$get("vess_km2"))
+  gfw_imgs <- .ee_num(ship_img$select("gfw_imgs")$reduceRegion(
+    ee$Reducer$mean(), geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
+  )$get("gfw_imgs"))
+  vhours_sum <- .ee_num(ship_img$select("vhours_sum")$reduceRegion(
+    ee$Reducer$sum(),  geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
+  )$get("vhours_sum"))
+  gfw_eval_failed <- .ee_num(ship_img$select("gfw_eval_failed")$reduceRegion(
+    ee$Reducer$mean(), geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
+  )$get("gfw_eval_failed"))
   
-  # Derived (client-side)
-  water_any_share  <- if (!is.na(area_km2)  && area_km2  > 0) wat_any / area_km2 else NA_real_
-  water_perm_share <- if (!is.na(area_km2)  && area_km2  > 0) wat_perm / area_km2 else NA_real_
-  shore_dens       <- if (!is.na(area_km2)  && area_km2  > 0) shore_km / area_km2 else NA_real_
+  # derived client-side
+  water_any_share  <- if (!is.na(area_km2) && area_km2 > 0) wat_any / area_km2 else NA_real_
+  water_perm_share <- if (!is.na(area_km2) && area_km2 > 0) wat_perm / area_km2 else NA_real_
+  shore_dens       <- if (!is.na(area_km2) && area_km2 > 0) shore_km / area_km2 else NA_real_
   crowd            <- if (!is.na(built_km2) && built_km2 > 0) pop_total / built_km2 else NA_real_
-  crowd_n500       <- if (!is.na(built_n500)&& built_n500> 0) pop_n500 / built_n500 else NA_real_
+  crowd_n500       <- if (!is.na(built_n500) && built_n500 > 0) pop_n500 / built_n500 else NA_real_
   
-  out <- tibble::tibble(
+  # Coerce ships to 0 when there were no images over AOI
+  if (!is.na(gfw_imgs) && gfw_imgs == 0) {
+    vess_km2   <- 0
+    vhours_sum <- 0
+  }
+  
+  out <- tibble(
     a0 = a0, a1 = a1, ac = adm1_code, yr = as.integer(y),
     pop_total = pop_total, built_km2 = built_km2,
     water_any_km2 = wat_any, water_perm_km2 = wat_perm,
@@ -933,73 +2255,34 @@ run_qc_one_region_all_vars <- function(
     pop_flood = pop_flood,
     pop_n500 = pop_n500, crowd = crowd, crowd_n500 = crowd_n500, rwi_n500 = rwi_n500,
     tmean = tmean, hot30 = hot30, wind_p95 = wind_p95, prcp = prcp, nl = nl,
-    vess_km2 = vess_km2, sar_ship = sar_ship
+    vess_km2 = vess_km2, sar_ship = sar_ship,
+    gfw_imgs = gfw_imgs, vhours_sum = vhours_sum, gfw_eval_failed = gfw_eval_failed
   )
   print(out)
   invisible(out)
 }
 
-# ---- run a quick row (2021, first ADM1)
-qc_row <- run_qc_one_region_all_vars(y = 2021L)
 
-# =========================
-# Pick a coastal ADM1 + run
-# =========================
-
-# Find an ADM1 whose shoreline length (5 km method) exceeds a threshold.
-# If none exceed the threshold, returns the ADM1 with the *max* shoreline.
-pick_coastal_adm1 <- function(threshold_km = 10) {
-  # uses: regions_fc, region_geom(), coarsen_mean(), PROJ_SUM, WATER_THRESH, .ee_num
-  codes <- as.character(
-    reticulate::py_to_r(regions_fc$aggregate_array("adm1_code")$getInfo())
-  )
-  stopifnot(length(codes) > 0)
-  
-  # 5km water & shoreline image (built once)
-  water_any_5 <- coarsen_mean(occ, PROJ_SUM)$gt(WATER_THRESH)
-  shoreline_km_img <- ee$Algorithms$CannyEdgeDetector(
-    water_any_5$selfMask()$toUint8(), 0.7, 1
-  )$focal_max(1)$gt(0)$
-    multiply(ee$Image$pixelArea()$sqrt()$reproject(PROJ_SUM))$
-    divide(1000)$rename("shoreline_km")
-  
-  best_code <- codes[1]
-  best_val  <- -Inf
-  
-  for (ac in codes) {
-    geom <- region_geom(ac)
-    val <- .ee_num(
-      shoreline_km_img$unmask(0)$reduceRegion(
-        ee$Reducer$sum(), geom, 5000L, maxPixels = 1e13
-      )$get("shoreline_km")
-    )
-    if (!is.na(val) && val > threshold_km) return(ac)
-    if (!is.na(val) && val > best_val) {
-      best_val  <- val
-      best_code <- ac
-    }
-  }
-  best_code
+# ---------------- convenience: pick Addis + 3 others (incl. coastal) ----------------
+pick_four_adm1 <- function(addis_code = "1227", coastal_threshold_km = 10) {
+  codes <- as.character(reticulate::py_to_r(regions_fc$aggregate_array("adm1_code")$getInfo()))
+  codes <- unique(codes)
+  out <- character(0)
+  if (addis_code %in% codes) out <- c(out, addis_code)
+  coast <- pick_coastal_adm1(threshold_km = coastal_threshold_km)
+  out <- unique(c(out, coast))
+  fill <- setdiff(codes, out)
+  out <- c(out, head(fill, 4 - length(out)))
+  unique(out)[1:min(4, length(unique(out)))]
 }
 
-# ---- Run QC for a coastal ADM1 (2021) ----
-coastal_ac <- pick_coastal_adm1(threshold_km = 10)
-cat("Picked coastal ADM1 code:", coastal_ac, "\n")
+# ---------------- RUN: Addis + 3 others (2021) ----------------
+adm1_list <- pick_four_adm1(addis_code = "1227", coastal_threshold_km = 25)
+cat("ADM1s chosen:", paste(adm1_list, collapse = ", "), "\n")
 
-qc_coastal_2021 <- run_qc_one_region_all_vars(y = 2021L, adm1_code = coastal_ac)
-
-# print full tibble (no truncation)
+qc_rows <- lapply(adm1_list, function(ac) run_qc_one_region_all_vars(y = 2021L, adm1_code = ac))
 options(tibble.print_max = Inf, tibble.width = Inf)
-qc_coastal_2021
-
-
-
-
-
-
-
-
-
+qc_rows
 
 
 
@@ -1257,14 +2540,53 @@ built_km2_500m_for_year <- function(y) {
 }
 
 # ----------------- vessels (ENABLED, 50 km) -----------------
-vessels_img_for_year <- function(y) {
-  if (!INCLUDE_VESSELS) return(ee$Image$constant(0)$rename("vessels_km2_mean")$reproject(PROJ_MEAN))
-  gfw <- ee$ImageCollection(GFW_COLLECTION_ID)$filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))
-  vh  <- gfw$sum()$clip(AOI_EXPANDED)$reproject(PROJ_MEAN)$rename("vessel_hours_all")
-  vh_km2 <- vh$divide(ee$Image$pixelArea()$divide(1e6)$reproject(PROJ_MEAN))$rename("vessels_km2_mean")
-  ee$Image(ee$Algorithms$If(gfw$size()$gt(0), vh_km2,
-                            ee$Image$constant(0)$rename("vessels_km2_mean")$reproject(PROJ_MEAN)))
+# Ships: hardened to return zeros; FIXED the size==0 branch band rename bug
+vessels_img_for_year <- function(y, aoi) {
+  proj <- PROJ_M10000
+  
+  # helper to build 3 zero bands + flag
+  zero_triplet <- function() {
+    ee$Image$constant(list(0, 0, 0))$toFloat()$
+      rename(c("vess_km2","gfw_imgs","vhours_sum"))$reproject(proj)
+  }
+  flag_img <- function(v) ee$Image$constant(v)$toFloat()$rename("gfw_eval_failed")$reproject(proj)
+  
+  if (!INCLUDE_VESSELS) {
+    return(zero_triplet()$addBands(flag_img(0)))
+  }
+  
+  gfw <- ee$ImageCollection(GFW_COLLECTION_ID)$
+    filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$
+    filterBounds(aoi)
+  
+  # Robust client-side size/evaluation check
+  gfw_n <- suppressWarnings(tryCatch(
+    reticulate::py_to_r(gfw$size()$getInfo()), error = function(e) NA_integer_
+  ))
+  
+  if (is.na(gfw_n)) {
+    # Evaluation failed (e.g., permissions/TOU) → zeros with flag = 1
+    return(zero_triplet()$addBands(flag_img(1)))
+  }
+  if (gfw_n == 0) {
+    # Truly empty over AOI → zeros with flag = 0
+    return(zero_triplet()$addBands(flag_img(0)))
+  }
+  
+  # Aggregate when images exist
+  vh   <- gfw$sum()$unmask(0)$reproject(proj)     # vessel_hours (possibly multi-band)
+  vh1  <- ee$Image(ee$Algorithms$If(
+    vh$bandNames()$size()$gt(1),
+    vh$reduce(ee$Reducer$sum())$rename("vhours"),
+    vh$rename("vhours")))$reproject(proj)
+  pxk2 <- ee$Image$pixelArea()$divide(1e6)$reproject(proj)   # km²
+  vess <- vh1$divide(pxk2)$rename("vess_km2")$unmask(0)$reproject(proj)
+  imgs <- ee$Image$constant(gfw_n)$toFloat()$rename("gfw_imgs")$reproject(proj)
+  
+  vess$addBands(imgs)$addBands(vh1$rename("vhours_sum"))$
+    addBands(flag_img(0))$unmask(0)$reproject(proj)
 }
+
 
 # ----------------- SAR ship detection (DISABLED by default) -----------------
 sar_ship_idx_for_year <- function(y) {
