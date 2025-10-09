@@ -539,22 +539,3048 @@ ensure_py_exporter()
 ## Download
 ########################################################################
 
+suppressPackageStartupMessages({
+  library(googledrive)
+  library(dplyr)
+  library(stringr)
+  library(readr)
+  library(purrr)
+  library(tidyr)
+  library(janitor)
+})
 
+`%||%` <- function(x, y) if (is.null(x) || length(x) == 0) y else x
 
+# ------------------------------------------------------------------------------
+# Config
+# ------------------------------------------------------------------------------
+# If you know specific export folder IDs, put them here (can be length>1):
+FOLDER_IDS <- c("1Gsy4-DN8riER2EhLSYyYgFYLvHAjJHox")  # your example
+# If you also want auto-discovery by name fragment, leave this TRUE:
+AUTO_DISCOVER_FOLDERS <- TRUE
+EE_FOLDER_NAME_FRAGMENT <- "ee_drowning_exports"
 
+# Accept both new and old file prefixes:
+ACCEPT_PREFIXES <- c("qc_full_", "drowning_features_")
 
+# Local destination
+local_export_dir <- "C:/Users/ryan_/Documents/R/india-surface-water/ee_exports"
+dir.create(local_export_dir, recursive = TRUE, showWarnings = FALSE)
 
+# Output filenames
+collated_rds <- file.path(local_export_dir, "ee_features_collated.rds")
+collated_csv <- file.path(local_export_dir, "ee_features_collated.csv.gz")
+joined_rds   <- file.path(local_export_dir, "ee_features_gbd_joined.rds")
+joined_csv   <- file.path(local_export_dir, "ee_features_gbd_joined.csv.gz")
+
+# ------------------------------------------------------------------------------
+# 1) Find export folders  (no use of dribble(); safe empties via tibble())
+# ------------------------------------------------------------------------------
+#find_ee_export_folders <- function(fragment = EE_FOLDER_NAME_FRAGMENT) {
+#  # returns a tibble of folders containing the fragment in their name
+#  tryCatch(
+#    googledrive::drive_find(
+#      q = sprintf("mimeType = 'application/vnd.google-apps.folder' and name contains '%s'", fragment),
+#      type = "folder",
+#      n_max = 1000
+#    ),
+#    error = function(e) tibble::tibble()
+#  )
+#}
+
+# If you often see auth prompts, pre-auth once near the top of your script:
+# googledrive::drive_auth(email = "ryan_essex@hotmail.com")
+
+#folders_auto <- if (isTRUE(AUTO_DISCOVER_FOLDERS)) find_ee_export_folders() else tibble::tibble()
+
+#folders_by_id <- purrr::map_dfr(FOLDER_IDS, function(fid) {
+#  tryCatch(
+#    googledrive::drive_get(googledrive::as_id(fid)),
+#    error = function(e) tibble::tibble()
+#  )
+#})
+
+#folders_drib <- dplyr::bind_rows(folders_auto, folders_by_id) |>
+#  dplyr::distinct(id, .keep_all = TRUE)
+
+#if (!nrow(folders_drib)) {
+#  stop("No Drive folders found. Check FOLDER_IDS or set AUTO_DISCOVER_FOLDERS = TRUE.")
+#}
+#message("Found ", nrow(folders_drib), " export folder(s).")
+
+# ------------------------------------------------------------------------------
+# 2) List matching CSVs in each folder  (error handlers return tibble(), not dribble())
+# ------------------------------------------------------------------------------
+#list_csvs_in_folder <- function(folder_drib, prefixes = ACCEPT_PREFIXES) {
+#  files <- tryCatch(
+#    googledrive::drive_ls(path = folder_drib, pattern = "\\.csv$", recursive = FALSE),
+#    error = function(e) tibble::tibble()
+#  )
+#  if (!nrow(files)) return(tibble::tibble())
+#  files |>
+#    dplyr::mutate(
+#      parent_folder = folder_drib$name,
+#      parent_id     = folder_drib$id,
+#      is_match      = purrr::map_lgl(name, function(nm) any(startsWith(nm, prefixes))),
+#      year          = suppressWarnings(readr::parse_integer(stringr::str_extract(name, "(?<!\\d)\\d{4}(?!\\d)")))
+#    ) |>
+#    dplyr::filter(is_match) |>
+#    dplyr::select(name, id, parent_folder, parent_id, drive_resource, year)
+#}
+
+# Build the file manifest (no dependency on dribble())
+#files_all <- purrr::map_dfr(seq_len(nrow(folders_drib)), function(i) {
+#  list_csvs_in_folder(folders_drib[i, ])
+#})
+
+#if (!nrow(files_all)) {
+#  stop("No matching CSV files found in the discovered folders.")
+#}
+#message("Discovered ", nrow(files_all), " CSV(s) in Drive.")
+
+# ------------------------------------------------------------------------------
+# 3) Download anything missing
+# ------------------------------------------------------------------------------
+#download_ee_exports <- function(files_drib, local_dir = local_export_dir, overwrite = FALSE) {
+#  if (!nrow(files_drib)) return(invisible(character(0)))
+#  paths <- character(nrow(files_drib))
+#  for (i in seq_len(nrow(files_drib))) {
+#    nm <- files_drib$name[i]
+#    id <- files_drib$id[i]
+#    out_path <- file.path(local_dir, nm)
+#    paths[i] <- out_path
+#    if (!file.exists(out_path) || isTRUE(overwrite)) {
+#      message(sprintf("Downloading: %s → %s", nm, out_path))
+#      drive_download(as_id(id), path = out_path, overwrite = TRUE)
+#    } else {
+#      message(sprintf("Exists (skip): %s", nm))
+#    }
+#  }
+#  invisible(paths)
+#}
+
+#download_ee_exports(files_all, overwrite = FALSE)
+
+# ------------------------------------------------------------------------------
+# 4) Collate & normalize
+# ------------------------------------------------------------------------------
+#QC_COLS <- c(
+#  "a0","a1","ac","yr",
+#  "pop_total","built_km2",
+#  "water_any_km2","water_perm_km2","water_any_share","water_perm_share",
+#  "shoreline_km","shore_dens",
+#  "pop_flood",
+#  "pop_n500","crowd","crowd_n500",
+#  "rwi_n500","wealth_nl",
+#  "tmean","hot30","wind_p95","prcp","nl",
+#  "vess_km2","sar_ship","gfw_imgs","vhours_sum","gfw_eval_failed"
+#)
+
+#read_one_csv <- function(path) {
+#  suppressWarnings(readr::read_csv(path, show_col_types = FALSE)) |>
+#    janitor::clean_names()
+#}
+
+#coerce_types_safely <- function(df) {
+#  df <- df |>
+#    mutate(
+#      a0 = as.character(.data$a0 %||% NA_character_),
+#      a1 = as.character(.data$a1 %||% NA_character_),
+#      ac = as.character(.data$ac %||% NA_character_),
+#      yr = suppressWarnings(as.integer(.data$yr %||% NA_integer_))
+#    )
+#  num_cols <- setdiff(intersect(QC_COLS, names(df)), c("a0","a1","ac","yr"))
+#  for (nm in num_cols) if (nm %in% names(df)) df[[nm]] <- suppressWarnings(as.numeric(df[[nm]]))
+#  df
+#}
+
+# Read everything that matches either prefix
+#local_csvs <- list.files(local_export_dir, pattern = "\\.csv$", full.names = TRUE)
+#local_csvs <- local_csvs[basename(local_csvs) %in% files_all$name]
+
+#if (!length(local_csvs)) stop("No local CSVs present after download.")
+
+#features_raw <- map_dfr(local_csvs, \(p) read_one_csv(p))
+
+# Keep only columns we know about (but don't crash if extras present)
+#keep_cols <- intersect(QC_COLS, names(features_raw))
+#features <- features_raw |>
+#  mutate(across(everything(), identity)) |>
+#  select(any_of(keep_cols)) |>
+#  coerce_types_safely() |>
+#  distinct(ac, yr, .keep_all = TRUE) # de-dup if overlapping chunks
+
+# Save collated features
+#write_rds(features, collated_rds, compress = "xz")
+#write_csv(features, collated_csv)
+#message("Saved collated EE features to:\n- ", collated_rds, "\n- ", collated_csv)
+
+#############################################################################
+## Local collate and join
+#############################################################################
+
+###############################################################################
+## EE exports → Local → Collate → (optional) Join with GBD
+## - No Drive calls. Works only from local CSVs you've already downloaded.
+###############################################################################
+
+suppressPackageStartupMessages({
+  library(dplyr); library(stringr); library(readr); library(purrr)
+  library(tidyr); library(janitor)
+})
+
+`%||%` <- function(x, y) if (is.null(x) || length(x) == 0) y else x
+
+# ------------------------------------------------------------------------------
+# Config (edit path/prefixes as needed)
+# ------------------------------------------------------------------------------
+local_export_dir <- "C:/Users/ryan_/Documents/R/india-surface-water/ee_exports"
+ACCEPT_PREFIXES  <- c("qc_full_", "drowning_features_", "qc_ADM2_", "qc_CITY_")  # include any you use
+SAVE_OUTPUTS     <- TRUE
+
+# Output filenames
+collated_rds <- file.path(local_export_dir, "ee_features_collated.rds")
+collated_csv <- file.path(local_export_dir, "ee_features_collated.csv.gz")
+joined_rds   <- file.path(local_export_dir, "ee_features_gbd_joined.rds")
+joined_csv   <- file.path(local_export_dir, "ee_features_gbd_joined.csv.gz")
+
+dir.create(local_export_dir, recursive = TRUE, showWarnings = FALSE)
+
+# ------------------------------------------------------------------------------
+# 1) Build local file manifest (this replaces Drive discovery)
+# ------------------------------------------------------------------------------
+all_csvs <- list.files(local_export_dir, pattern = "\\.csv$", full.names = TRUE)
+if (!length(all_csvs)) stop("No CSVs found in: ", local_export_dir)
+
+# keep only accepted prefixes
+prefix_regex <- paste0("^(", paste0(stringr::str_replace_all(ACCEPT_PREFIXES, "([\\W])", "\\\\\\1"), collapse = "|"), ")")
+keep_idx     <- grepl(prefix_regex, basename(all_csvs))
+if (!any(keep_idx)) {
+  stop("No CSVs match accepted prefixes in ", local_export_dir, 
+       ". Prefixes: ", paste(ACCEPT_PREFIXES, collapse = ", "))
+}
+
+files_all <- tibble::tibble(
+  name = basename(all_csvs[keep_idx]),
+  path = all_csvs[keep_idx],
+  year = suppressWarnings(readr::parse_integer(stringr::str_extract(basename(all_csvs[keep_idx]), "(?<!\\d)\\d{4}(?!\\d)")))
+)
+message("Found ", nrow(files_all), " local CSV(s) to collate.")
+
+# ------------------------------------------------------------------------------
+# 2) Collate & normalize
+# ------------------------------------------------------------------------------
+QC_COLS <- c(
+  "a0","a1","ac","yr",
+  "pop_total","built_km2",
+  "water_any_km2","water_perm_km2","water_any_share","water_perm_share",
+  "shoreline_km","shore_dens",
+  "pop_flood",
+  "pop_n500","crowd","crowd_n500",
+  "rwi_n500","wealth_nl",
+  "tmean","hot30","wind_p95","prcp","nl",
+  "vess_km2","sar_ship","gfw_imgs","vhours_sum","gfw_eval_failed"
+)
+
+char_cols <- c("a0","a1","ac")
+int_cols  <- c("yr")
+num_cols  <- setdiff(QC_COLS, c(char_cols, int_cols))
+
+read_and_normalize <- function(path) {
+  df <- suppressWarnings(readr::read_csv(path, show_col_types = FALSE))
+  df <- janitor::clean_names(df)
+  
+  # Add missing columns with correct type
+  missing <- setdiff(QC_COLS, names(df))
+  for (nm in missing) {
+    if (nm %in% char_cols)      df[[nm]] <- NA_character_
+    else if (nm %in% int_cols)  df[[nm]] <- NA_integer_
+    else                        df[[nm]] <- NA_real_
+  }
+  
+  # Keep exactly the QC columns (canonical order)
+  df <- df[, QC_COLS, drop = FALSE]
+  
+  # Coerce types BEFORE binding
+  df <- df %>%
+    mutate(
+      a0 = as.character(.data$a0),
+      a1 = as.character(.data$a1),
+      ac = as.character(.data$ac),
+      yr = suppressWarnings(as.integer(.data$yr))
+    )
+  for (nm in num_cols) df[[nm]] <- suppressWarnings(as.numeric(df[[nm]]))
+  
+  df$src_file <- basename(path)
+  df
+}
+
+features_raw <- purrr::map_dfr(files_all$path, read_and_normalize)
+
+# Collate: if multiple files have the same (ac, yr), keep the last by filename
+features <- features_raw %>%
+  arrange(ac, yr, desc(src_file)) %>%
+  filter(!is.na(ac), !is.na(yr)) %>%
+  distinct(ac, yr, .keep_all = TRUE)
+
+message("Collated rows: ", nrow(features),
+        " | ADM codes: ", n_distinct(features$ac),
+        " | years: ", n_distinct(features$yr))
+
+# quick peek
+features %>% count(yr, sort = TRUE) %>% print(n = 20)
+
+# ---- (optional) save collated features
+if (isTRUE(SAVE_OUTPUTS)) {
+  readr::write_rds(features, collated_rds, compress = "xz")
+  readr::write_csv(features, collated_csv)
+  message("Saved collated features to:\n- ", collated_rds, "\n- ", collated_csv)
+}
+
+##############
+##############
+
+# ------------------------------------------------------------------------------
+# 5) Join with your GBD slice
+# ------------------------------------------------------------------------------
+# Assumes you have 'gbd_data' and the GBD slice `gbd_sub` from earlier in your script.
+# Also assumes you've built `gbd_matched` (adm1_name → adm1_code + adm0_name).
+
+if (!exists("gbd_sub")) stop("gbd_sub not found in the environment.")
+if (!exists("gbd_matched")) stop("gbd_matched not found; build your crosswalk first.")
+
+gbd_join <- gbd_sub %>%
+  left_join(gbd_matched %>% select(adm1_name, adm1_code, adm0_name), by = "adm1_name") %>%
+  filter(!is.na(adm1_code)) %>%
+  mutate(adm1_code = as.character(adm1_code),
+         year = as.integer(year))
+
+# Align names for join keys with features (ac, yr)
+features2 <- features %>% rename(adm1_code = ac, year = yr)
+
+dat_joined <- gbd_join %>%
+  inner_join(features2, by = c("adm1_code","year"))
+
+message("Joined rows: ", nrow(dat_joined),
+        " | ADM1: ", dplyr::n_distinct(dat_joined$adm1_code),
+        " | years: ", dplyr::n_distinct(dat_joined$year))
+
+# Save joined data
+write_rds(dat_joined, joined_rds, compress = "xz")
+write_csv(dat_joined, joined_csv)
+message("Saved GBD-joined dataset to:\n- ", joined_rds, "\n- ", joined_csv)
+
+# Optional: response var for modelling (as you had)
+dat_joined <- dat_joined %>%
+  mutate(y = log(pmax(rate_per100k, 0) + 1e-6))
 
 ########################################################################
 ## Descriptive
 ########################################################################
 
+################################################################################
+## Descriptives & visuals
+## - Water exposure: levels & change
+## - Maritime coverage: treat “no imagery” → NA (not 0)
+################################################################################
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(stringr)
+  library(ggplot2)
+  library(scales)
+  library(readr)
+  library(purrr)
+})
+
+out_dir <- file.path(local_export_dir, "figs")
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+d <- dat_joined %>%
+  # Maritime coverage fix:
+  mutate(
+    gfw_has_coverage = !is.na(gfw_imgs) & is.finite(gfw_imgs) & gfw_imgs > 0 & (is.na(gfw_eval_failed) | gfw_eval_failed == 0),
+    vess_km2_adj     = if_else(gfw_has_coverage, as.numeric(vess_km2), NA_real_),
+    vhours_sum_adj   = if_else(gfw_has_coverage, as.numeric(vhours_sum), NA_real_)
+  )
+
+# ----------------------- quick high-level checks ------------------------------
+message("# ADM1: ", n_distinct(d$adm1_code),
+        " | years: ", n_distinct(d$year),
+        " | coverage (GFW imgs>0): ", percent(mean(d$gfw_has_coverage, na.rm = TRUE)))
+
+# Save a small coverage table by year
+cov_year <- d %>%
+  group_by(year) %>%
+  summarise(
+    n_regions = n_distinct(adm1_code),
+    n_with_coverage = sum(gfw_has_coverage, na.rm = TRUE),
+    share_with_coverage = n_with_coverage / n_regions
+  ) %>% ungroup()
+
+#write_csv(cov_year, file.path(local_export_dir, "gfw_coverage_by_year.csv"))
+
+# ====================== 1) Regions with MOST/LEAST water ======================
+
+# Choose latest year per region (so each ADM1 contributes once)
+d_latest <- d %>%
+  group_by(adm1_code) %>%
+  filter(year == max(year, na.rm = TRUE)) %>%
+  slice_tail(n = 1) %>%
+  ungroup()
+
+# Top/bottom by ANY water share
+top_any <- d_latest %>%
+  arrange(desc(water_any_share)) %>%
+  slice_head(n = 15) %>%
+  mutate(label = sprintf("%s — %s", a0, a1))
+
+bot_any <- d_latest %>%
+  arrange(water_any_share) %>%
+  slice_head(n = 15) %>%
+  mutate(label = sprintf("%s — %s", a0, a1))
+
+# Plot: Top 15 water_any_share (latest year)
+p_top <- ggplot(top_any, aes(x = reorder(label, water_any_share), y = water_any_share)) +
+  geom_col() +
+  coord_flip() +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  labs(x = NULL, y = "Share of area that is water (any, %)",
+       title = "ADM1 with highest water share (latest year)") +
+  theme_minimal(base_size = 12)
+
+print(p_top)
+
+#ggsave(file.path(out_dir, "water_any_share_top15_latest.png"), p_top, width = 8, height = 6, dpi = 200)
+
+# Plot: Bottom 15 water_any_share (latest year)
+p_bot <- ggplot(bot_any, aes(x = reorder(label, -water_any_share), y = water_any_share)) +
+  geom_col() +
+  coord_flip() +
+  scale_y_continuous(labels = percent_format(accuracy = 1)) +
+  labs(x = NULL, y = "Share of area that is water (any, %)",
+       title = "ADM1 with lowest water share (latest year)") +
+  theme_minimal(base_size = 12)
+
+#ggsave(file.path(out_dir, "water_any_share_bottom15_latest.png"), p_bot, width = 8, height = 6, dpi = 200)
+
+print(p_bot)
+
+# ====================== 2) Change over time (trends) ==========================
+# Compute first/last and deltas per ADM1 for water_any_share & water_perm_share
+delta_tbl <- d %>%
+  arrange(adm1_code, year) %>%
+  group_by(adm1_code, a0, a1) %>%
+  summarise(
+    yr_first = min(year, na.rm = TRUE),
+    yr_last  = max(year, na.rm = TRUE),
+    any_first  = water_any_share[which.min(year)],
+    any_last   = water_any_share[which.max(year)],
+    perm_first = water_perm_share[which.min(year)],
+    perm_last  = water_perm_share[which.max(year)],
+    any_delta  = any_last - any_first,
+    perm_delta = perm_last - perm_first,
+    .groups = "drop"
+  )
+
+#write_csv(delta_tbl, file.path(local_export_dir, "water_share_deltas_by_adm1.csv"))
+
+# Top movers (increase) and decliners for ANY water share
+top_up   <- delta_tbl %>% arrange(desc(any_delta)) %>% slice_head(n = 12)
+top_down <- delta_tbl %>% arrange(any_delta)        %>% slice_head(n = 12)
+
+# Plot deltas (ANY water share)
+plot_delta_bar <- function(df, title) {
+  ggplot(df, aes(x = reorder(sprintf("%s — %s", a0, a1), any_delta), y = any_delta)) +
+    geom_col() +
+    coord_flip() +
+    scale_y_continuous(labels = percent_format(accuracy = 1)) +
+    labs(x = NULL, y = "Δ any-water share (pp)", title = title,
+         subtitle = "First vs last observed year per region") +
+    theme_minimal(base_size = 12)
+}
+
+p_up   <- plot_delta_bar(top_up,   "Largest increases in water share")
+p_down <- plot_delta_bar(top_down, "Largest decreases in water share")
+
+print(p_up)
+print(p_down)
+
+#ggsave(file.path(out_dir, "water_any_share_top_increases.png"), p_up, width = 8, height = 6, dpi = 200)
+#ggsave(file.path(out_dir, "water_any_share_top_decreases.png"), p_down, width = 8, height = 6, dpi = 200)
+
+# Time-series lines for the top movers (ANY water share)
+plot_ts_for <- function(codes, title) {
+  dd <- d %>% filter(adm1_code %in% codes)
+  ggplot(dd, aes(x = year, y = water_any_share, group = a1)) +
+    geom_line() +
+    facet_wrap(vars(a0, a1), scales = "free_y") +
+    scale_y_continuous(labels = percent_format(accuracy = 1)) +
+    labs(x = NULL, y = "Any-water share (%)", title = title) +
+    theme_minimal(base_size = 11)
+}
+
+p_ts_up   <- plot_ts_for(top_up$adm1_code,   "Time series: regions with largest increases")
+p_ts_down <- plot_ts_for(top_down$adm1_code, "Time series: regions with largest decreases")
+
+print(p_ts_down)
+print(p_ts_up)
+
+#ggsave(file.path(out_dir, "water_any_share_ts_top_increases.png"), p_ts_up,   width = 10, height = 8, dpi = 200)
+#ggsave(file.path(out_dir, "water_any_share_ts_top_decreases.png"), p_ts_down, width = 10, height = 8, dpi = 200)
+
+# ====================== 3) Maritime data quality & descriptives ===============
+# Coverage share over time
+p_cov <- ggplot(cov_year, aes(x = year, y = share_with_coverage)) +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(labels = percent_format(accuracy = 1), limits = c(0,1)) +
+  labs(x = NULL, y = "Regions with GFW coverage (%)",
+       title = "GFW vessel-hours coverage (imagery present)") +
+  theme_minimal(base_size = 12)
+
+print(p_cov)
+#ggsave(file.path(out_dir, "gfw_coverage_share_by_year.png"), p_cov, width = 8, height = 5, dpi = 200)
+
+# Distribution of vessel density (only where coverage exists)
+p_vess <- d %>%
+  filter(gfw_has_coverage) %>%
+  ggplot(aes(x = factor(year), y = vess_km2_adj)) +
+  geom_boxplot(outlier.alpha = 0.3) +
+  scale_y_continuous(labels = comma) +
+  labs(x = "Year", y = "Vessel-hours per km² (where coverage > 0 images)",
+       title = "Vessel activity (coverage-filtered)") +
+  theme_minimal(base_size = 12)
+
+print(p_vess)
+#ggsave(file.path(out_dir, "vessel_hours_km2_box_by_year.png"), p_vess, width = 10, height = 5.5, dpi = 200)
+
+# Optional: a quick table to verify zeros wiped to NA where no imagery
+mar_summary <- d %>%
+  summarise(
+    rows_total = n(),
+    rows_with_imgs = sum(gfw_has_coverage, na.rm = TRUE),
+    vess_non_na_after = sum(!is.na(vess_km2_adj)),
+    vhours_non_na_after = sum(!is.na(vhours_sum_adj)),
+    vess_all_na_share = mean(is.na(vess_km2_adj)),
+    vhours_all_na_share = mean(is.na(vhours_sum_adj))
+  )
+
+print(mar_summary)
+#write_csv(mar_summary, file.path(local_export_dir, "maritime_summary_after_na_fix.csv"))
+
+# ====================== 4) Optional CSVs with top/bottom lists ================
+#write_csv(top_any  %>% select(a0, a1, water_any_share, year), file.path(local_export_dir, "top15_water_share_latest.csv"))
+#write_csv(bot_any  %>% select(a0, a1, water_any_share, year), file.path(local_export_dir, "bottom15_water_share_latest.csv"))
 
 
+################################################################################
+## Descriptives for modelling GBD drowning rates vs environmental exposures
+################################################################################
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(purrr); library(stringr)
+})
+
+stopifnot(exists("dat_joined"))
+
+# --------------------- 1) Maritime coverage fix -------------------------------
+# Coverage: we treat imagery as present only if gfw_imgs>0 AND no eval failure.
+d0 <- dat_joined %>%
+  mutate(
+    gfw_has_coverage = !is.na(gfw_imgs) & is.finite(gfw_imgs) &
+      gfw_imgs > 0 & (is.na(gfw_eval_failed) | gfw_eval_failed == 0),
+    vess_km2_fixed   = if_else(gfw_has_coverage, as.numeric(vess_km2), NA_real_),
+    vhours_sum_fixed = if_else(gfw_has_coverage, as.numeric(vhours_sum), NA_real_)
+  )
+
+cat("\n# Maritime coverage check (share of rows with imagery by year)\n")
+d0 %>%
+  group_by(year) %>%
+  summarise(
+    n = n(),
+    with_coverage = sum(gfw_has_coverage, na.rm = TRUE),
+    share = with_coverage / n
+  ) %>%
+  arrange(year) %>%
+  print(n = 50)
+
+cat("\n# Maritime zeros that are likely 'no data' (pre-fix vs post-fix)\n")
+mar_zero_tbl <- tibble(
+  metric = c("vess_km2", "vhours_sum"),
+  zeros_before = c(sum(d0$vess_km2 == 0, na.rm = TRUE),
+                   sum(d0$vhours_sum == 0, na.rm = TRUE)),
+  NAs_after = c(sum(is.na(d0$vess_km2_fixed)),
+                sum(is.na(d0$vhours_sum_fixed))),
+  coverage_rows = sum(d0$gfw_has_coverage, na.rm = TRUE),
+  total_rows = nrow(d0)
+)
+print(mar_zero_tbl)
+
+# --------------------- 2) Candidate predictors & outcome ----------------------
+# Choose a clean set of environmental exposures (adjust as you like)
+predictors <- c(
+  "water_any_share","water_perm_share","shore_dens",
+  "pop_total","pop_n500","crowd","crowd_n500",
+  "rwi_n500","wealth_nl",   # either/both; you can drop one later
+  "tmean","hot30","wind_p95","prcp","nl",
+  "vess_km2_fixed"          # coverage-adjusted maritime metric
+)
+
+# Keep only columns that actually exist in your current dataset
+predictors <- intersect(predictors, names(d0))
+
+# Outcome from GBD (keep both raw rate and your log(y))
+outcome <- c("rate_per100k","y")
+outcome <- intersect(outcome, names(d0))
+
+cat("\n# Using predictors:\n"); print(predictors)
+cat("\n# Using outcome(s):\n"); print(outcome)
+
+# Modelling frame (do NOT drop NAs yet; we want to see missingness)
+df <- d0 %>%
+  select(a0, a1, adm1_code, year, all_of(outcome), all_of(predictors))
+
+# --------------------- 3) Missingness (overall & by year) --------------------
+cat("\n# Missingness by variable (overall)\n")
+miss_overall <- df %>%
+  summarise(across(all_of(c(outcome, predictors)), ~sum(is.na(.)))) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "n_na") %>%
+  mutate(pct_na = n_na / nrow(df))
+miss_overall %>%
+  arrange(desc(pct_na)) %>%
+  print(n = 100)
+
+cat("\n# Missingness by variable & year (first 200 rows)\n")
+miss_by_year <- df %>%
+  group_by(year) %>%
+  summarise(across(all_of(c(outcome, predictors)), ~sum(is.na(.))), .groups = "drop") %>%
+  arrange(year)
+print(miss_by_year, n = 200)
+
+# --------------------- 4) Basic descriptives (median, IQR, etc.) -------------
+desc_stats <- function(x) {
+  x <- suppressWarnings(as.numeric(x))
+  x <- x[is.finite(x)]
+  if (!length(x)) return(c(n=0, min=NA, q1=NA, med=NA, mean=NA, q3=NA, max=NA))
+  qs <- quantile(x, probs = c(0.25, 0.5, 0.75), na.rm = TRUE, names = FALSE)
+  c(n=length(x), min=min(x), q1=qs[1], med=qs[2], mean=mean(x), q3=qs[3], max=max(x))
+}
+
+cat("\n# Descriptives for predictors (using available values)\n")
+desc_tbl <- map_dfr(predictors, function(v) {
+  as_tibble_row(setNames(list(v), "variable")) %>%
+    bind_cols(as_tibble_row(desc_stats(df[[v]])))
+})
+print(desc_tbl, n = 200)
+
+cat("\n# Descriptives for outcome(s)\n")
+desc_out <- map_dfr(outcome, function(v) {
+  as_tibble_row(setNames(list(v), "variable")) %>%
+    bind_cols(as_tibble_row(desc_stats(df[[v]])))
+})
+print(desc_out, n = 50)
+
+# --------------------- 5) Spearman correlations with outcome -----------------
+# Use complete cases pairwise vs outcome; this is *not* a model yet.
+if ("rate_per100k" %in% outcome) {
+  cat("\n# Spearman rho with rate_per100k\n")
+  cor_rate <- map_dfr(predictors, function(v) {
+    ok <- complete.cases(df[[v]], df$rate_per100k)
+    if (!any(ok)) return(tibble(variable = v, rho = NA_real_, p_value = NA_real_, n = 0))
+    ct <- suppressWarnings(cor.test(df[[v]][ok], df$rate_per100k[ok], method = "spearman", exact = FALSE))
+    tibble(variable = v, rho = unname(ct$estimate), p_value = unname(ct$p.value), n = sum(ok))
+  }) %>% arrange(desc(abs(rho)))
+  print(cor_rate, n = 200)
+}
+
+if ("y" %in% outcome) {
+  cat("\n# Spearman rho with log outcome y\n")
+  cor_y <- map_dfr(predictors, function(v) {
+    ok <- complete.cases(df[[v]], df$y)
+    if (!any(ok)) return(tibble(variable = v, rho = NA_real_, p_value = NA_real_, n = 0))
+    ct <- suppressWarnings(cor.test(df[[v]][ok], df$y[ok], method = "spearman", exact = FALSE))
+    tibble(variable = v, rho = unname(ct$estimate), p_value = unname(ct$p.value), n = sum(ok))
+  }) %>% arrange(desc(abs(rho)))
+  print(cor_y, n = 200)
+}
+
+# --------------------- 6) Collinearity scan among predictors -----------------
+cat("\n# High-collinearity predictor pairs (|rho| >= 0.80)\n")
+
+# Optionally prune predictors that are all-NA or duplicates before scanning
+pred_use <- predictors
+# Drop rwi_n500 (all NA)
+pred_use <- setdiff(pred_use, "rwi_n500")
+# If nl and wealth_nl are the same series, keep only one (we'll auto-check)
+same_series <- function(a, b, df) {
+  xa <- df[[a]]; xb <- df[[b]]
+  ok <- complete.cases(xa, xb)
+  if (!any(ok)) return(FALSE)
+  # Treat as "same" if correlation ~1 and values match on complete cases
+  suppressWarnings(abs(cor(xa[ok], xb[ok])) > 0.999 & all(xa[ok] == xb[ok]))
+}
+if ("nl" %in% pred_use && "wealth_nl" %in% pred_use && same_series("nl","wealth_nl", df)) {
+  message("`nl` and `wealth_nl` are identical on observed rows → dropping `wealth_nl`.")
+  pred_use <- setdiff(pred_use, "wealth_nl")
+}
+
+# Pairwise Spearman using combn()
+pair_list <- combn(pred_use, 2, simplify = FALSE)
+pairs_tbl <- purrr::map_dfr(pair_list, function(pr) {
+  v1 <- pr[1]; v2 <- pr[2]
+  x1 <- df[[v1]]; x2 <- df[[v2]]
+  ok <- stats::complete.cases(x1, x2)
+  if (!any(ok)) return(tibble::tibble(var1 = v1, var2 = v2, rho = NA_real_, n = 0))
+  tibble::tibble(
+    var1 = v1,
+    var2 = v2,
+    rho  = suppressWarnings(cor(x1[ok], x2[ok], method = "spearman")),
+    n    = sum(ok)
+  )
+})
+
+pairs_tbl %>%
+  dplyr::filter(is.finite(rho), abs(rho) >= 0.60) %>%
+  dplyr::arrange(dplyr::desc(abs(rho))) %>%
+  print(n = 200)
+
+# --------------------- 7) Build a clean modelling frame (in-memory only) -----
+# Final predictor set for modelling (after the pruning above)
+pred_final <- pred_use
+
+model_df <- df %>%
+  dplyr::transmute(
+    a0, a1, adm1_code, year,
+    rate_per100k = rate_per100k,
+    y = if ("y" %in% names(df)) y else log(pmax(rate_per100k, 0) + 1e-6),
+    !!!rlang::syms(pred_final)
+  )
+
+cat("\n# Modelling frame summary (non-missing outcome)\n")
+model_df %>%
+  dplyr::filter(!is.na(rate_per100k)) %>%
+  dplyr::summarise(
+    rows = dplyr::n(),
+    adm1 = dplyr::n_distinct(adm1_code),
+    years = dplyr::n_distinct(year),
+    min_year = min(year, na.rm = TRUE),
+    max_year = max(year, na.rm = TRUE)
+  ) %>% print()
+
+cat("\n# Head (12 rows)\n")
+print(head(model_df, 12))
 
 ########################################################################
-## Modelling
+## Modelling - Identifying most influential variables re. environemental exposure
 ########################################################################
+
+###############################################################################
+## Modelling: Between (A), Within FE (B), Maritime FE (C: all vs coastal)
+## - Keep only `nl` (drop RWI)
+## - Use log1p(pop_n500)
+## - Compare linear vs spline specifications
+## - Model C: run for all regions and coastal-only
+###############################################################################
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(purrr); library(stringr)
+  library(mgcv)       # GAM
+  library(fixest)     # FE models + etable
+  library(splines)    # ns() bases
+})
+
+stopifnot(exists("dat_joined"))
+
+`%||%` <- function(x, y) if (is.null(x) || length(x) == 0) y else x
+
+## ---------------------------------------------------------------------------
+## 0) Prep: ensure maritime coverage-fix object `d0` exists; define coastal flag
+## ---------------------------------------------------------------------------
+if (!exists("d0")) {
+  d0 <- dat_joined %>%
+    mutate(
+      gfw_has_coverage = !is.na(gfw_imgs) & is.finite(gfw_imgs) &
+        gfw_imgs > 0 & (is.na(gfw_eval_failed) | gfw_eval_failed == 0),
+      vess_km2_fixed   = if_else(gfw_has_coverage, as.numeric(vess_km2), NA_real_)
+    )
+}
+
+# Coastal definition (tunable):
+COASTAL_MIN_SHORE_DENS <- 0.05  # km coastline per km^2; set to 0.00 to be permissive
+d0 <- d0 %>%
+  mutate(
+    coastal = dplyr::coalesce( shore_dens > COASTAL_MIN_SHORE_DENS,
+                               shoreline_km > 0,            # fallback if shore_dens missing
+                               water_any_share > 0,         # last-resort fallback
+                               FALSE)
+  )
+
+cat("\n# Coastal flag summary (current threshold = ", COASTAL_MIN_SHORE_DENS, ")\n", sep = "")
+d0 %>% distinct(adm1_code, coastal) %>% count(coastal) %>% print()
+
+## ---------------------------------------------------------------------------
+## A) BETWEEN-ADM1 models (one row per ADM1): Linear vs GAM (splines)
+## ---------------------------------------------------------------------------
+between <- dat_joined %>%
+  mutate(log1p_pop_n500 = log1p(pop_n500)) %>%
+  group_by(adm1_code) %>%
+  summarise(
+    y = mean(y),  # log(rate)
+    water_perm_share = first(water_perm_share),
+    nl = mean(nl),
+    tmean = mean(tmean),
+    prcp = mean(prcp, na.rm = TRUE),
+    wind_p95 = mean(wind_p95),
+    log1p_pop_n500 = mean(log1p_pop_n500, na.rm = TRUE),
+    .groups = "drop"
+  ) %>% 
+  select(adm1_code, y, tmean, prcp, log1p_pop_n500, water_perm_share, nl, wind_p95) %>%
+  na.omit()
+
+cat("\n# BETWEEN data: ADM1 n = ", nrow(between), "\n", sep = "")
+print(summary(between[, -1]))
+
+# Linear OLS
+mA_lin <- lm(y ~ tmean + prcp + log1p_pop_n500 + water_perm_share + nl + wind_p95,
+             data = between)
+
+# GAM with smooths for the variables most likely nonlinear
+mA_gam <- gam(y ~ s(tmean, k = 5) + s(prcp, k = 5) + s(log1p_pop_n500, k = 5) +
+                water_perm_share + nl + wind_p95,
+              data = between, method = "REML")
+
+cat("\n## Model A: Linear OLS vs GAM (Between)\n")
+cat("\n-- OLS summary --\n"); print(summary(mA_lin))
+cat("\n-- GAM summary --\n"); print(summary(mA_gam))
+
+# Quick fit comparison
+cat("\n-- Model AIC/BIC --\n")
+AIC_BIC_A <- data.frame(
+  model = c("A_linear","A_gam"),
+  AIC   = c(AIC(mA_lin), AIC(mA_gam)),
+  BIC   = c(BIC(mA_lin), BIC(mA_gam))
+)
+print(AIC_BIC_A, row.names = FALSE)
+
+## ---------------------------------------------------------------------------
+## B) WITHIN (Two-way FE): Linear vs NS() splines for key time-varying vars
+## ---------------------------------------------------------------------------
+panel <- dat_joined %>%
+  mutate(log1p_pop_n500 = log1p(pop_n500)) %>%
+  select(adm1_code, year, y, tmean, prcp, wind_p95, nl, log1p_pop_n500) %>%
+  na.omit()
+
+cat("\n# PANEL data: rows = ", nrow(panel),
+    " | ADM1 = ", dplyr::n_distinct(panel$adm1_code),
+    " | years = ", dplyr::n_distinct(panel$year), "\n", sep = "")
+
+# Linear FE
+mB_lin <- feols(y ~ tmean + prcp + wind_p95 + nl + log1p_pop_n500 |
+                  adm1_code + year,
+                data = panel, cluster = ~adm1_code)
+
+# FE with natural splines for possible nonlinearity
+mB_ns  <- feols(y ~ ns(tmean, df = 4) + ns(prcp, df = 4) + ns(log1p_pop_n500, df = 4) +
+                  wind_p95 + nl |
+                  adm1_code + year,
+                data = panel, cluster = ~adm1_code)
+
+cat("\n## Model B: Linear FE vs FE with spline bases (Within)\n")
+etable(list(mB_lin, mB_ns), se = "cluster", tex = FALSE,
+       headers = c("B_linear","B_ns_splines"))
+
+## ---------------------------------------------------------------------------
+## C) Maritime 2012–2016 FE: All regions vs Coastal-only; Linear vs Splines
+## ---------------------------------------------------------------------------
+mar_base <- d0 %>%
+  filter(year %in% 2012:2016) %>%
+  mutate(
+    log1p_pop_n500 = log1p(pop_n500),
+    log1p_vess     = log1p(pmax(vess_km2_fixed %||% NA_real_, 0))
+  ) %>%
+  select(adm1_code, year, y, tmean, prcp, wind_p95, nl,
+         log1p_pop_n500, log1p_vess, coastal)
+
+# ALL regions with non-missing features
+mar_all <- mar_base %>% drop_na(y, tmean, prcp, wind_p95, nl, log1p_pop_n500, log1p_vess)
+cat("\n# Maritime ALL: rows = ", nrow(mar_all),
+    " | ADM1 = ", n_distinct(mar_all$adm1_code),
+    " | years = ", n_distinct(mar_all$year), "\n", sep = "")
+
+# COASTAL-only subset
+mar_coast <- mar_all %>% filter(coastal)
+cat("# Maritime COASTAL: rows = ", nrow(mar_coast),
+    " | ADM1 = ", n_distinct(mar_coast$adm1_code),
+    " | years = ", n_distinct(mar_coast$year), "\n", sep = "")
+
+# Linear FE (ALL and COASTAL)
+mC_all_lin <- feols(y ~ tmean + prcp + wind_p95 + nl + log1p_pop_n500 + log1p_vess |
+                      adm1_code + year,
+                    data = mar_all, cluster = ~adm1_code)
+
+mC_coast_lin <- feols(y ~ tmean + prcp + wind_p95 + nl + log1p_pop_n500 + log1p_vess |
+                        adm1_code + year,
+                      data = mar_coast, cluster = ~adm1_code)
+
+# FE with spline bases for climate/pop (ALL and COASTAL)
+mC_all_ns <- feols(y ~ ns(tmean, 4) + ns(prcp, 4) + ns(log1p_pop_n500, 4) +
+                     wind_p95 + nl + log1p_vess |
+                     adm1_code + year,
+                   data = mar_all, cluster = ~adm1_code)
+
+mC_coast_ns <- feols(y ~ ns(tmean, 4) + ns(prcp, 4) + ns(log1p_pop_n500, 4) +
+                       wind_p95 + nl + log1p_vess |
+                       adm1_code + year,
+                     data = mar_coast, cluster = ~adm1_code)
+
+cat("\n## Model C: FE with maritime (2012–2016) — All vs Coastal; Linear vs Splines\n")
+etable(list(mC_all_lin, mC_all_ns, mC_coast_lin, mC_coast_ns),
+       se = "cluster", tex = FALSE,
+       headers = c("C_all_linear","C_all_ns","C_coast_linear","C_coast_ns"))
+
+# === D′) Between-ADM1 Elastic Net with LOCO CV ===
+suppressPackageStartupMessages({ library(dplyr); library(glmnet); library(splines); })
+
+# Build between-ADM1 means (one row per ADM1)
+between_en <- dat_joined %>%
+  mutate(
+    log1p_pop_n500 = log1p(pop_n500),
+    nearwater_share = pmin(1, pmax(0, pop_n500 / pmax(pop_total, 1))),   # scale-free exposure
+    water_perm_ratio = water_perm_share / pmax(water_any_share, 1e-9)
+  ) %>%
+  group_by(adm1_code) %>%
+  summarise(
+    a0 = dplyr::first(a0),
+    y  = mean(y),
+    tmean = mean(tmean),
+    prcp  = mean(prcp, na.rm = TRUE),
+    nl    = mean(nl),
+    wind_p95 = mean(wind_p95),
+    log1p_pop_n500 = mean(log1p_pop_n500),
+    nearwater_share = mean(nearwater_share),
+    water_perm_ratio = mean(water_perm_ratio),
+    .groups = "drop"
+  ) %>% tidyr::drop_na()
+
+# Design: ns() splines (portable) + linear terms
+X_en <- cbind(
+  ns(between_en$tmean, df = 4),
+  ns(between_en$prcp,  df = 4),
+  ns(between_en$log1p_pop_n500, df = 4),
+  nl           = between_en$nl,
+  wind_p95     = between_en$wind_p95,
+  nearwater_share = between_en$nearwater_share,
+  water_perm_ratio = between_en$water_perm_ratio
+)
+colnames(X_en)[1:4]  <- paste0("s_tmean_", 1:4)
+colnames(X_en)[5:8]  <- paste0("s_prcp_",  1:4)
+colnames(X_en)[9:12] <- paste0("s_logp_",  1:4)
+
+y_en <- between_en$y
+
+# Country-blocked folds (LOCO) using 'a0' (country name)
+set.seed(1)
+cid      <- as.integer(as.factor(between_en$a0))
+fold_map <- sample.int(5, length(unique(cid)), replace = TRUE)
+foldid   <- fold_map[cid]
+
+set.seed(42)
+cv_en <- cv.glmnet(X_en, y_en, alpha = 0.5, family = "gaussian",
+                   standardize = TRUE, foldid = foldid)
+
+cat("\n[Between EN] LOCO RMSE (log rate):", sqrt(min(cv_en$cvm)), "\n")
+coefs <- as.matrix(coef(cv_en, s = "lambda.min"))
+print(coefs[coefs[,1] != 0, , drop = FALSE])
+
+###############################################################################
+## Risk scoring for new regions + Risk-adjusted benchmarking for existing ones
+## Depends on your existing objects: dat_joined, d0 (has gfw_has_coverage / vess_km2_fixed)
+###############################################################################
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(purrr); library(stringr)
+  library(glmnet); library(splines); library(fixest)
+})
+
+`%||%` <- function(x, y) if (is.null(x) || length(x) == 0) y else x
+safe_div <- function(a, b, eps = 1e-9) a / pmax(b, eps)
+
+## ---------------------------------------------------------------------------
+## 0) Build BETWEEN data with portable features (one row per ADM1)
+## ---------------------------------------------------------------------------
+between_en <- dat_joined %>%
+  mutate(
+    log1p_pop_n500 = log1p(pop_n500),
+    nearwater_share = pmin(1, pmax(0, pop_n500 / pmax(pop_total, 1e-9))),
+    water_perm_ratio = safe_div(water_perm_share, pmax(water_any_share, 1e-9))
+  ) %>%
+  group_by(a0, adm1_code) %>%
+  summarise(
+    y  = mean(y),  # log(rate) average across years
+    tmean  = mean(tmean),
+    prcp   = mean(prcp, na.rm = TRUE),
+    nl     = mean(nl),
+    wind_p95 = mean(wind_p95),
+    log1p_pop_n500 = mean(log1p_pop_n500, na.rm = TRUE),
+    nearwater_share = mean(nearwater_share, na.rm = TRUE),
+    water_perm_ratio = mean(water_perm_ratio, na.rm = TRUE),
+    .groups = "drop"
+  ) %>% tidyr::drop_na()
+
+## Helper to make & apply portable spline specs
+mk_spline_spec <- function(x, df = 4, min_unique = 6) {
+  xf <- x[is.finite(x)]
+  if (length(unique(xf)) < min_unique) return(list(type = "linear"))
+  basis <- ns(xf, df = df)
+  list(type = "spline",
+       df = df,
+       knots = attr(basis, "knots"),
+       Boundary.knots = attr(basis, "Boundary.knots"),
+       intercept = isTRUE(attr(basis, "intercept")))
+}
+apply_spec <- function(x, spec) {
+  if (identical(spec$type, "linear")) return(matrix(x, ncol = 1))
+  ns(x,
+     df = spec$df,
+     knots = spec$knots,
+     Boundary.knots = spec$Boundary.knots,
+     intercept = spec$intercept)
+}
+
+## Build specs on training data
+S_t     <- mk_spline_spec(between_en$tmean,  df = 4)
+S_prcp  <- mk_spline_spec(between_en$prcp,   df = 4)
+S_logp  <- mk_spline_spec(between_en$log1p_pop_n500, df = 4)
+
+## Design matrix for EN (Between)
+X_en <- cbind(
+  apply_spec(between_en$tmean,  S_t),
+  apply_spec(between_en$prcp,   S_prcp),
+  apply_spec(between_en$log1p_pop_n500, S_logp),
+  nl               = between_en$nl,
+  wind_p95         = between_en$wind_p95,
+  nearwater_share  = between_en$nearwater_share,
+  water_perm_ratio = between_en$water_perm_ratio
+)
+colnames(X_en)[1:4]  <- paste0("s_tmean_", 1:4)
+colnames(X_en)[5:8]  <- paste0("s_prcp_",  1:4)
+colnames(X_en)[9:12] <- paste0("s_logp_",  1:4)
+
+y_en <- between_en$y
+
+## Country-blocked folds (LOCO)
+set.seed(1)
+cid      <- as.integer(as.factor(between_en$a0))
+fold_map <- sample.int(5, length(unique(cid)), replace = TRUE)
+foldid   <- fold_map[cid]
+
+set.seed(42)
+cv_en <- cv.glmnet(X_en, y_en, alpha = 0.5, family = "gaussian",
+                   standardize = TRUE, foldid = foldid)
+
+cat("\n[Between EN] LOCO RMSE (log rate):", sqrt(min(cv_en$cvm)), "\n")
+coefs <- as.matrix(coef(cv_en, s = "lambda.min"))
+cat("\n[Between EN] Nonzero coefficients:\n")
+print(coefs[coefs[,1] != 0, , drop = FALSE])
+
+## ---------------------------------------------------------------------------
+## 1) Portable SCORER for new regions with exposures but no outcomes
+##    - Provide a data.frame with columns:
+##      tmean, prcp, nl, wind_p95, pop_n500, pop_total,
+##      water_any_share, water_perm_share
+
+### NOTE NO DATA FOR THIS - EXAMPLE
+
+## ---------------------------------------------------------------------------
+score_new_regions <- function(new_df) {
+  stopifnot(all(c("tmean","prcp","nl","wind_p95",
+                  "pop_n500","pop_total","water_any_share","water_perm_share") %in% names(new_df)))
+  new_df <- new_df %>%
+    mutate(
+      log1p_pop_n500 = log1p(pop_n500),
+      nearwater_share = pmin(1, pmax(0, pop_n500 / pmax(pop_total, 1e-9))),
+      water_perm_ratio = safe_div(water_perm_share, pmax(water_any_share, 1e-9))
+    )
+  X_new <- cbind(
+    apply_spec(new_df$tmean,  S_t),
+    apply_spec(new_df$prcp,   S_prcp),
+    apply_spec(new_df$log1p_pop_n500, S_logp),
+    nl               = new_df$nl,
+    wind_p95         = new_df$wind_p95,
+    nearwater_share  = new_df$nearwater_share,
+    water_perm_ratio = new_df$water_perm_ratio
+  )
+  colnames(X_new)[1:4]  <- paste0("s_tmean_", 1:4)
+  colnames(X_new)[5:8]  <- paste0("s_prcp_",  1:4)
+  colnames(X_new)[9:12] <- paste0("s_logp_",  1:4)
+  yhat_log <- as.numeric(predict(cv_en, newx = X_new, s = "lambda.min"))
+  tibble::as_tibble(new_df) %>%
+    mutate(pred_log_rate = yhat_log,
+           pred_rate_per100k = pmax(exp(pred_log_rate) - 1e-6, 0))
+}
+
+## Example (dummy numbers — replace with real satellite exposures)
+## new_regions <- tibble::tibble(
+##   name = c("Fictionland Coastal L1"),
+##   tmean = 22, prcp = 1200, nl = 0.2, wind_p95 = 6.0,
+##   pop_n500 = 250000, pop_total = 2e6,
+##   water_any_share = 0.03, water_perm_share = 0.005
+## )
+## score_new_regions(new_regions) %>% select(name, pred_rate_per100k) %>% print()
+
+## ---------------------------------------------------------------------------
+## 2) Risk-adjusted performance: who’s better/worse than expected?
+##    Two-way FE with splines. ADM1 fixed effect = performance offset.
+## ---------------------------------------------------------------------------
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(fixest)
+  library(splines)  # for ns()
+})
+
+stopifnot(exists("dat_joined"))
+
+# Build panel (keep only variables we need; no NAs)
+panel <- dat_joined %>%
+  mutate(log1p_pop_n500 = log1p(pop_n500)) %>%
+  select(a0, a1, adm1_code, year, y, tmean, prcp, wind_p95, nl, log1p_pop_n500) %>%
+  tidyr::drop_na()
+
+# Helper: robust Within R^2 extractor across fixest versions
+get_wr2 <- function(m) {
+  out <- tryCatch(fixest::r2(m, type = "within"), error = function(e) NA_real_)
+  if (!is.numeric(out) || length(out) != 1) {
+    # Fallbacks if needed
+    out <- tryCatch(as.numeric(fixest::fitstat(m, "wr2")), error = function(e) NA_real_)
+  }
+  out
+}
+
+# Fit two-way FE with spline bases for likely non-linear covariates
+m_within_ns <- feols(
+  y ~ ns(tmean, 4) + ns(prcp, 4) + ns(log1p_pop_n500, 4) + wind_p95 + nl | adm1_code + year,
+  data = panel,
+  cluster = ~ adm1_code
+)
+
+# Print diagnostics (no rounding shenanigans)
+cat("\n[Within FE] Obs:", nobs(m_within_ns), "\n")
+wr2_val <- get_wr2(m_within_ns)
+cat("[Within FE] Within R2:", if (is.finite(wr2_val)) sprintf("%.4f", wr2_val) else "(NA)", "\n\n")
+
+# ---------------------------------------------------------------------------
+# Risk-adjusted performance by ADM1:
+#   - The ADM1 fixed effect (in log space) is the performance offset
+#   - Negative offset = lower observed drowning than expected given exposures
+# ---------------------------------------------------------------------------
+fe_adm1 <- fixef(m_within_ns)$adm1_code  # named vector
+
+perf_tbl <- tibble::tibble(
+  adm1_code        = names(fe_adm1),
+  perf_log_offset  = as.numeric(fe_adm1)
+) %>%
+  left_join(panel %>% distinct(adm1_code, a0, a1), by = "adm1_code") %>%
+  arrange(perf_log_offset)
+
+cat("[Risk-adjusted performance] Top 10 better-than-expected (more negative = better)\n")
+print(head(perf_tbl, 10))
+
+cat("\n[Risk-adjusted performance] Bottom 10 worse-than-expected (more positive = worse)\n")
+print(tail(perf_tbl, 10))
+
+# ---------------------------------------------------------------------------
+# US-only league table (change 'a0' value to target another country if needed)
+# ---------------------------------------------------------------------------
+us_perf <- perf_tbl %>%
+  filter(a0 == "United States of America") %>%
+  arrange(perf_log_offset)
+
+cat("\n[US] Risk-adjusted performance (ADM1 fixed effects; negative = better):\n")
+print(us_perf, n = nrow(us_perf))
+
+## US PLOT
+
+## ================= Diagnostics-friendly US slice + predictions =================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr)
+  library(ggplot2); library(sf); library(geodata)
+  library(viridisLite); library(stringr)
+  # optional, only if you want to combine plots at the end:
+  # library(patchwork)
+})
+
+stopifnot(exists("m_within_ns"), exists("panel"))
+
+# 1) Pick a US year with coverage
+choose_us_year <- function(pnl, min_states = 30) {
+  counts <- pnl %>%
+    filter(a0 == "United States of America") %>%
+    count(year, name = "n_states") %>%
+    arrange(desc(year))
+  if (!nrow(counts)) stop("No US rows found in panel.")
+  pick <- counts %>% filter(n_states >= min_states) %>% slice(1)
+  if (!nrow(pick)) pick <- counts %>% slice(1)
+  list(year = pick$year[[1]], n_states = pick$n_states[[1]])
+}
+YEAR_PLOT <- choose_us_year(panel, min_states = 30)$year
+message("US plot year chosen: ", YEAR_PLOT)
+
+# 2) Slice one row per state for that year
+us_y <- panel %>%
+  filter(a0 == "United States of America", year == YEAR_PLOT) %>%
+  distinct(adm1_code, a1, year, .keep_all = TRUE)
+
+stopifnot(nrow(us_y) > 0)
+
+# 3) Get linear part and FE contributions
+lin_part <- as.numeric(predict(m_within_ns, newdata = us_y, fixef = FALSE))
+fe_contrib <- predict(m_within_ns, newdata = us_y, fixef = TRUE)
+
+# Robustly extract FE pieces across fixest versions:
+if (is.data.frame(fe_contrib)) {
+  fe_year_vec  <- if ("year" %in% names(fe_contrib))  as.numeric(fe_contrib$year)      else rep(0, nrow(us_y))
+  fe_state_vec <- if ("adm1_code" %in% names(fe_contrib)) as.numeric(fe_contrib$adm1_code) else rep(0, nrow(us_y))
+  # full linear predictor = linear + (state FE + year FE)
+  yhat_full_lp     <- lin_part + rowSums(fe_contrib, na.rm = TRUE)
+  # exposure-based "expected" = linear + year FE only
+  yhat_no_state_lp <- lin_part + fe_year_vec
+  perf_log_offset  <- fe_state_vec
+} else if (is.numeric(fe_contrib)) {
+  # Older fixest can return the SUM of FE; separate them using fixef() maps
+  fe_state_map <- fixef(m_within_ns)$adm1_code
+  fe_year_map  <- fixef(m_within_ns)$year
+  perf_log_offset  <- unname(fe_state_map[as.character(us_y$adm1_code)])
+  fe_year_vec      <- unname(fe_year_map[as.character(us_y$year)])
+  yhat_no_state_lp <- lin_part + fe_year_vec
+  yhat_full_lp     <- yhat_no_state_lp + perf_log_offset
+} else {
+  stop("Unexpected return type from predict(..., fixef = TRUE).")
+}
+
+# 4) Back to rates and compute performance metrics
+us_eval <- us_y %>%
+  mutate(
+    obs_rate        = pmax(exp(y) - 1e-6, 0),
+    exp_rate        = pmax(exp(yhat_no_state_lp) - 1e-6, 0),   # expected given exposures + year
+    full_rate       = pmax(exp(yhat_full_lp) - 1e-6, 0),       # full (incl. state FE)
+    perf_log_offset = perf_log_offset,                          # state FE (log-space)
+    perf_rate_diff  = obs_rate - exp_rate,
+    perf_rate_ratio = ifelse(exp_rate > 0, obs_rate / exp_rate, NA_real_)
+  ) %>%
+  arrange(perf_log_offset) %>%
+  mutate(perf_rank = row_number())
+
+message("US states in eval: ", nrow(us_eval))
+
+# =======================
+# CONUS + Hawaii inset map (rank choropleth)
+# =======================
+
+suppressPackageStartupMessages({
+  library(dplyr); library(sf); library(geodata); library(ggplot2)
+  library(viridisLite); library(stringr)
+})
+
+stopifnot(exists("us_eval"))     # needs columns a1 (state name) and perf_rank
+stopifnot(exists("YEAR_PLOT"))   # e.g., 2021
+
+# helper for name canonicalization (same as before)
+canon <- function(x){
+  x <- tolower(trimws(as.character(x)))
+  if (requireNamespace("stringi", quietly = TRUE)) x <- stringi::stri_trans_general(x, "Latin-ASCII")
+  gsub("\\s+", " ", gsub("[^a-z0-9 ]+", " ", x))
+}
+
+# 1) Get GADM L1 states
+usa_all <- geodata::gadm(country = "United States of America", level = 1, path = tempdir()) |>
+  sf::st_as_sf() |>
+  mutate(NAME_1 = as.character(NAME_1))
+
+# 2) Split: drop Alaska + territories AND Hawaii from the "mainland" layer; keep DC
+drop_states <- c("Alaska", "Puerto Rico", "Guam", "American Samoa",
+                 "United States Virgin Islands", "Northern Mariana Islands", "Hawaii")
+usa_mainland <- usa_all |>
+  filter(!NAME_1 %in% drop_states)
+
+hawaii <- usa_all |> filter(NAME_1 == "Hawaii")
+
+# 3) Shift Hawaii near the mainland (simple lon/lat translation)
+SHIFT_LON <- 35    # degrees east (moves ~-157 → ~-122)
+SHIFT_LAT <-  2.5  # degrees north
+
+hawaii <- sf::st_transform(hawaii, sf::st_crs(usa_mainland))
+sf::st_geometry(hawaii) <- sf::st_geometry(hawaii) + c(SHIFT_LON, SHIFT_LAT)
+sf::st_crs(hawaii) <- sf::st_crs(usa_mainland)    # keep CRS after geometry math
+usa_mainland <- sf::st_make_valid(usa_mainland)
+hawaii       <- sf::st_make_valid(hawaii)
+
+# 4) Combine back (CONUS + shifted HI)
+usa_conus_hi <- dplyr::bind_rows(usa_mainland, hawaii)
+
+# --- helpers (put above step 5) -----------------------------------------------
+# normalize common prefixes so "State of Florida" → "Florida", etc.
+norm_state_name <- function(x) {
+  x <- tolower(trimws(as.character(x)))
+  x <- gsub("[^a-z0-9 ]+", " ", x)
+  x <- gsub("\\s+", " ", x)
+  x <- sub("^state of ", "", x)
+  x <- sub("^commonwealth of ", "", x)
+  x <- sub("^territory of ", "", x)
+  x <- trimws(x)
+  # DC aliases
+  x <- ifelse(x %in% c("dc","d c","washington dc","washington d c"),
+              "district of columbia", x)
+  x
+}
+
+# USPS abbreviation from (possibly messy) name; adds DC
+name_to_abbr <- function(x) {
+  nx <- tools::toTitleCase(norm_state_name(x))
+  ab <- state.abb[match(nx, state.name)]     # 50 states
+  ab[nx %in% c("District Of Columbia")] <- "DC"
+  ab
+}
+
+# 5) Join performance ranks (USPS-abbrev primary key + fuzzy fallback)
+# --------------------------------------------------------------------
+# Build keys on both sides
+gadm_keys <- usa_conus_hi |>
+  sf::st_drop_geometry() |>
+  dplyr::transmute(NAME_1,
+                   k_name = norm_state_name(NAME_1),
+                   k_abbr = name_to_abbr(NAME_1))
+
+eval_keys <- us_eval |>
+  dplyr::transmute(a1, perf_rank,
+                   k_name = norm_state_name(a1),
+                   k_abbr = name_to_abbr(a1)) |>
+  dplyr::distinct(k_abbr, .keep_all = TRUE)  # de-dup just in case
+
+# primary join by USPS abbreviation
+j1 <- dplyr::left_join(gadm_keys, eval_keys[, c("k_abbr","perf_rank")],
+                       by = "k_abbr")
+
+# any still-unmatched? (e.g., odd names)
+unmatched <- j1 |>
+  dplyr::filter(is.na(perf_rank)) |>
+  dplyr::select(NAME_1, k_name) |>
+  dplyr::distinct()
+
+if (nrow(unmatched)) {
+  message("Unmatched after USPS join: ", paste(unmatched$NAME_1, collapse = ", "))
+  
+  # try exact name join on normalized names
+  j1 <- j1 |>
+    dplyr::left_join(eval_keys[, c("k_name","perf_rank")],
+                     by = "k_name", suffix = c("", "_byname")) |>
+    dplyr::mutate(perf_rank = dplyr::coalesce(perf_rank, perf_rank_byname)) |>
+    dplyr::select(-perf_rank_byname)
+  
+  # fuzzy fallback if needed
+  still <- j1 |>
+    dplyr::filter(is.na(perf_rank)) |>
+    dplyr::select(NAME_1, k_name) |>
+    dplyr::distinct()
+  
+  if (nrow(still) && requireNamespace("fuzzyjoin", quietly = TRUE)) {
+    fj <- fuzzyjoin::stringdist_left_join(
+      still, eval_keys[, c("k_name","perf_rank")],
+      by = c("k_name" = "k_name"),
+      method = "jw", max_dist = 0.12, distance_col = "dist"
+    ) |>
+      dplyr::group_by(NAME_1) |>
+      dplyr::slice_min(dist, n = 1, with_ties = FALSE) |>
+      dplyr::ungroup() |>
+      dplyr::select(NAME_1, perf_rank)
+    
+    j1 <- j1 |>
+      dplyr::left_join(fj, by = "NAME_1", suffix = c("", "_fuzzy")) |>
+      dplyr::mutate(perf_rank = dplyr::coalesce(perf_rank, perf_rank_fuzzy)) |>
+      dplyr::select(-perf_rank_fuzzy)
+  }
+}
+
+# --- Manual patches for stubborn states (insert here, after building j1) -----
+manual_states <- c("Florida","Maryland","Montana")  # add more if needed
+
+manual_fix <- us_eval %>%
+  dplyr::filter(a1 %in% manual_states) %>%
+  dplyr::transmute(NAME_1 = a1, perf_rank_manual = perf_rank)
+
+j1 <- j1 %>%
+  dplyr::left_join(manual_fix, by = "NAME_1") %>%
+  dplyr::mutate(perf_rank = dplyr::coalesce(perf_rank, perf_rank_manual)) %>%
+  dplyr::select(-perf_rank_manual)
+# ----------------------------------------------------------------------------- 
+
+
+# Final attach back to geometry
+us_map <- usa_conus_hi %>%
+  dplyr::left_join(j1 %>% dplyr::select(NAME_1, perf_rank), by = "NAME_1")
+
+# Quick check
+missing_now <- us_map$NAME_1[is.na(us_map$perf_rank)]
+if (length(missing_now)) {
+  message("Still missing after all joins: ", paste(missing_now, collapse = ", "))
+}
+
+# 6) Plot (yellow = worse i.e., higher rank)
+#    Crop to a neat bounding box around CONUS + inset Hawaii
+x_lim <- c(-128, -65)  # lon
+y_lim <- c(  20,  50)  # lat
+
+p_map <- ggplot(us_map) +
+  geom_sf(aes(fill = perf_rank), color = "grey30", linewidth = 0.2) +
+  scale_fill_gradientn(
+    colors = viridisLite::viridis(6, direction = 1),   # yellow at high values = worse
+    na.value = "grey90",
+    name = "Performance rank\n(yellow = worse)"
+  ) +
+  coord_sf(xlim = x_lim, ylim = y_lim, expand = FALSE) +
+  labs(
+    title    = paste0("US risk-adjusted performance (", YEAR_PLOT, ")"),
+    subtitle = "Rank by ADM1 fixed effect (log offset). Negative = better than expected.",
+    caption  = "Expected = covariates + year FE; full = expected + state FE"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    legend.position = "right",
+    panel.grid.major = element_line(color = "grey90", linewidth = 0.3)
+  )
+
+print(p_map)
+
+# 6) Observed vs Expected scatter (color by FE; 1:1 line)
+# --- pick extremes to label (by rank; change to perf_log_offset if you prefer) ---
+best3  <- us_eval %>% arrange(perf_rank, perf_log_offset) %>% slice_head(n = 3)
+worst3 <- us_eval %>% arrange(desc(perf_rank), desc(perf_log_offset)) %>% slice_head(n = 3)
+lab_df <- dplyr::bind_rows(best3, worst3) %>%
+  mutate(label = paste0(a1, " (#", perf_rank, ")"))
+
+# --- Observed vs Expected scatter with precise label anchors ---
+p_scatter <- ggplot(us_eval, aes(x = exp_rate, y = obs_rate)) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, color = "grey55") +
+  geom_point(aes(color = perf_log_offset), size = 2.6, alpha = 0.95) +
+  # halo to make labeled points obvious
+  geom_point(
+    data = lab_df,
+    aes(x = exp_rate, y = obs_rate),
+    size = 3.8, color = "black", alpha = 0.9
+  ) +
+  scale_color_gradientn(colors = viridisLite::viridis(256),
+                        name = "State FE (log)\n(neg = better)") +
+  labs(title = "Observed vs Expected drowning rate",
+       subtitle = "Top 3 (better) and bottom 3 (worse) states labeled",
+       x = "Expected (per 100k)", y = "Observed (per 100k)") +
+  theme_minimal(base_size = 11)
+
+# labels: explicit x/y mapping + connector to the exact point
+if (requireNamespace("ggrepel", quietly = TRUE)) {
+  set.seed(42)
+  p_scatter <- p_scatter +
+    ggrepel::geom_text_repel(
+      data = lab_df,
+      aes(x = exp_rate, y = obs_rate, label = label),
+      size = 3.3,
+      box.padding = 0.4,
+      point.padding = 0.35,
+      min.segment.length = 0,      # always draw a connector
+      segment.color = "grey40",
+      segment.size = 0.3,
+      max.overlaps = Inf
+    )
+} else {
+  # fallback without repel
+  p_scatter <- p_scatter +
+    geom_text(
+      data = lab_df,
+      aes(x = exp_rate, y = obs_rate, label = label),
+      size = 3.3, vjust = -0.6
+    )
+}
+
+print(p_scatter)
+
+# 7) Optional lollipop of the state FE (ranked)
+p_lollipop <- us_eval %>%
+  arrange(perf_log_offset) %>%
+  mutate(a1 = factor(a1, levels = a1)) %>%
+  ggplot(aes(x = a1, y = perf_log_offset)) +
+  geom_segment(aes(xend = a1, y = 0, yend = perf_log_offset), color = "grey70") +
+  geom_point(aes(color = perf_log_offset), size = 2.4) +
+  scale_color_gradientn(colors = viridisLite::viridis(256), guide = "none") +
+  coord_flip() +
+  labs(title = "Risk-adjusted performance (state FE, log scale)",
+       x = NULL, y = "State fixed effect (log)") +
+  theme_minimal(base_size = 10) +
+  theme(panel.grid.minor = element_blank())
+
+# Print individually (or combine with patchwork if you loaded it)
+print(p_map)
+print(p_scatter)
+print(p_lollipop)
+
+
+
+
+
+
+
+
+
+## ---------------------------------------------------------------------------
+## 3) Maritime-enhanced FE (2012–2016), ALL and COASTAL  — robust & console-only
+## ---------------------------------------------------------------------------
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr)
+  library(fixest); library(splines)
+})
+
+stopifnot(exists("dat_joined"))
+
+# Build d0 if needed (coverage-aware maritime signal)
+if (!exists("d0")) {
+  d0 <- dat_joined %>%
+    mutate(
+      gfw_has_coverage = !is.na(gfw_imgs) & is.finite(gfw_imgs) &
+        gfw_imgs > 0 & (is.na(gfw_eval_failed) | gfw_eval_failed == 0),
+      vess_km2_fixed   = if_else(gfw_has_coverage, as.numeric(vess_km2), NA_real_)
+    )
+}
+
+# Coastal flag (tune threshold as needed)
+COASTAL_MIN_SHORE_DENS <- 0.05
+d0 <- d0 %>%
+  mutate(
+    coastal = dplyr::coalesce(
+      shore_dens > COASTAL_MIN_SHORE_DENS,
+      shoreline_km > 0,
+      water_any_share > 0,
+      FALSE
+    )
+  )
+
+# Maritime window + features (log1p transforms)
+mar_base <- d0 %>%
+  filter(year %in% 2012:2016) %>%
+  mutate(
+    log1p_pop_n500 = log1p(pop_n500),
+    # If no coverage -> vess_km2_fixed is NA; log1p keeps it NA
+    log1p_vess     = ifelse(is.finite(vess_km2_fixed), log1p(pmax(vess_km2_fixed, 0)), NA_real_)
+  ) %>%
+  select(a0, a1, adm1_code, year, y, tmean, prcp, wind_p95, nl,
+         log1p_pop_n500, log1p_vess, coastal) %>%
+  drop_na()
+
+# All vs coastal subsets
+mar_all   <- mar_base
+mar_coast <- mar_base %>% filter(coastal)
+
+# FE with spline bases (same spec both subsets)
+mC_all_ns <- feols(
+  y ~ ns(tmean, 4) + ns(prcp, 4) + ns(log1p_pop_n500, 4) + wind_p95 + nl + log1p_vess |
+    adm1_code + year,
+  data = mar_all, cluster = ~ adm1_code
+)
+
+mC_coast_ns <- feols(
+  y ~ ns(tmean, 4) + ns(prcp, 4) + ns(log1p_pop_n500, 4) + wind_p95 + nl + log1p_vess |
+    adm1_code + year,
+  data = mar_coast, cluster = ~ adm1_code
+)
+
+# Robust Within-R² extractor (works across fixest versions)
+get_wr2 <- function(m) {
+  out <- suppressWarnings(tryCatch(fixest::r2(m, type = "within"), error = function(e) NA_real_))
+  if (!is.numeric(out) || length(out) != 1 || is.na(out)) {
+    out <- suppressWarnings(tryCatch(as.numeric(fixest::fitstat(m, "wr2")), error = function(e) NA_real_))
+  }
+  out
+}
+
+wr2_all   <- get_wr2(mC_all_ns)
+wr2_coast <- get_wr2(mC_coast_ns)
+
+cat("\n[Maritime FE] ALL:    Obs =", nobs(mC_all_ns),
+    " | Within R2 =", if (is.finite(wr2_all)) sprintf("%.4f", wr2_all) else "(NA)", "\n")
+cat(  "[Maritime FE] COASTAL: Obs =", nobs(mC_coast_ns),
+      " | Within R2 =", if (is.finite(wr2_coast)) sprintf("%.4f", wr2_coast) else "(NA)", "\n\n")
+
+# Clean one-line readouts for the maritime term
+ct_all   <- coeftable(mC_all_ns)
+ct_coast <- coeftable(mC_coast_ns)
+
+fmt_row <- function(ct, term = "log1p_vess") {
+  if (!term %in% rownames(ct)) return("(term not present)")
+  est <- ct[term, "Estimate"]; se <- ct[term, "Std. Error"]; p  <- ct[term, "Pr(>|t|)"]
+  sprintf("β=%.3f, se=%.3f, p=%.3g", est, se, p)
+}
+
+cat("[Maritime FE] log1p_vess (ALL):    ", fmt_row(ct_all),   "\n")
+cat("[Maritime FE] log1p_vess (COASTAL):", fmt_row(ct_coast), "\n")
+
+
+###############################################################################
+## Done.
+## - Use score_new_regions(new_df) to predict in places with exposures only.
+## - Use perf_tbl/us_perf to see who’s better/worse than expected given exposures.
+## - Maritime FE adds signal where GFW coverage exists (2012–2016).
+###############################################################################
+
+#############################################################################
+## Predict risk/exposure for Uganda and Paraguay - large scale example
+#############################################################################
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(purrr); library(stringr)
+  library(readr); library(janitor)
+  library(googledrive)
+  library(reticulate)
+  library(glmnet); library(splines)
+})
+
+`%||%` <- function(x, y) if (is.null(x) || length(x) == 0) y else x
+safe_div <- function(a, b, eps = 1e-9) a / pmax(b, eps)
+
+# ------------------------------------------------------------
+# Config
+# ------------------------------------------------------------
+PROJECT_ID  <- "india-surface-water"
+TARGET_YEAR <- 2021L
+COUNTRIES   <- c("Uganda", "Paraguay")
+EXPORT_FOLDER_NAME_FRAGMENT <- "ee_drowning_exports"
+# If you know the exact Drive folder id, put it here; else leave NULL to auto-discover
+FOLDER_ID   <- NULL
+
+# Local destination
+local_export_dir <- "C:/Users/ryan_/Documents/R/india-surface-water/ee_exports"
+dir.create(local_export_dir, recursive = TRUE, showWarnings = FALSE)
+
+# A unique prefix to find just these exports later
+PREFIX_BASE <- sprintf("qc_UGA_PRY_y%04d", TARGET_YEAR)
+
+# ------------------------------------------------------------
+# 0) Preconditions & helpers
+# ------------------------------------------------------------
+stopifnot(exists("dat_joined"))
+
+if (!exists("ee_qc_mapper")) stop("ee_qc_mapper not found in the environment. Please source your EE QC mapper first.")
+if (!exists(".py_export_table_to_drive")) stop(".py_export_table_to_drive not found. Run ensure_py_exporter() from your earlier script.")
+
+# Initialize EE if needed
+if (!exists("ee")) {
+  ee <- import("ee", delay_load = FALSE)
+  ee$Initialize(project = PROJECT_ID)
+  ee$data$setDeadline(1800000L)
+}
+
+# GAUL L1 -> Uganda + Paraguay as one FeatureCollection, with identity props
+ee_regions_l1_for_countries <- function(countries_chr) {
+  fc <- ee$FeatureCollection("FAO/GAUL/2015/level1")$select(
+    c("ADM0_NAME","ADM1_NAME","ADM1_CODE")
+  )$
+    filter(ee$Filter$inList("ADM0_NAME", ee$List(as.list(countries_chr))))$
+    map(function(f) {
+      f <- ee$Feature(f)
+      f$set(
+        "adm1_code", ee$String(ee$Number(f$get("ADM1_CODE"))$format()),
+        "adm1_name", ee$String(f$get("ADM1_NAME")),
+        "adm0_name", ee$String(f$get("ADM0_NAME"))
+      )
+    })
+  fc
+}
+
+# Build an EE FeatureCollection of QC rows for a list of ADM1 codes for a given year
+ee_qc_fc_for_codes_year <- function(region_fc, codes_chr, y_int) {
+  subfc <- region_fc$filter(
+    ee$Filter$inList("adm1_code", ee$List(as.list(as.character(codes_chr))))
+  )
+  subfc$map(ee_qc_mapper(as.integer(y_int)))$
+    map(function(f) ee$Feature(NULL, ee$Feature(f)$toDictionary()))
+}
+
+# Robust Drive folder resolver
+resolve_export_folder <- function(folder_id = FOLDER_ID, fragment = EXPORT_FOLDER_NAME_FRAGMENT) {
+  if (!is.null(folder_id) && nzchar(folder_id)) {
+    dr <- tryCatch(googledrive::drive_get(googledrive::as_id(folder_id)),
+                   error = function(e) NULL)
+    if (!is.null(dr) && nrow(dr) == 1) return(dr)
+  }
+  # auto-discover by name fragment (pick the first hit)
+  cand <- tryCatch(
+    googledrive::drive_find(
+      q = sprintf("mimeType = 'application/vnd.google-apps.folder' and name contains '%s'", fragment),
+      type = "folder",
+      n_max = 50
+    ),
+    error = function(e) NULL
+  )
+  if (is.null(cand) || !nrow(cand)) stop("Could not find a Drive folder containing: ", fragment)
+  cand[1, ]
+}
+
+# List files in folder that match our prefix
+drive_list_prefix <- function(folder_dribble, prefix) {
+  stopifnot(nrow(folder_dribble) == 1)
+  files <- googledrive::drive_find(
+    q = sprintf("'%s' in parents and trashed = false", folder_dribble$id),
+    n_max = 2000
+  )
+  if (!nrow(files)) return(tibble::tibble())
+  files %>%
+    filter(grepl(paste0("^", prefix, ".*\\.csv$"), name)) %>%
+    select(name, id, drive_resource)
+}
+
+# Download (skip if already present)
+download_prefix_to_local <- function(folder_dribble, prefix, out_dir = local_export_dir) {
+  df <- drive_list_prefix(folder_dribble, prefix)
+  if (!nrow(df)) { message("No matching CSVs found yet for prefix: ", prefix); return(invisible(NULL)) }
+  message("Found ", nrow(df), " file(s) for prefix ", prefix, ". Downloading…")
+  for (i in seq_len(nrow(df))) {
+    out <- file.path(out_dir, df$name[i])
+    if (!file.exists(out)) {
+      googledrive::drive_download(file = df$id[i], path = out, overwrite = FALSE)
+    }
+  }
+  invisible(TRUE)
+}
+
+# ------------------------------------------------------------
+# 1) Launch EE export for Uganda + Paraguay (TARGET_YEAR)
+# ------------------------------------------------------------
+regions_fc <- ee_regions_l1_for_countries(COUNTRIES)
+n_regions  <- tryCatch(regions_fc$size()$getInfo(), error = function(e) 0)
+message("Regions matched (GAUL L1) for ", paste(COUNTRIES, collapse = " + "), ": ", n_regions)
+stopifnot(n_regions > 0)
+
+adm1_codes <- as.character(
+  reticulate::py_to_r(regions_fc$aggregate_array("adm1_code")$getInfo())
+)
+
+# Chunk exports if many regions
+REGIONS_PER_CHUNK <- 50L
+idx <- seq_along(adm1_codes)
+chunks <- split(adm1_codes, ceiling(idx / REGIONS_PER_CHUNK))
+
+# Launch tasks (random hex suffix added inside _export_table_to_drive)
+#tasks <- list()
+#for (i in seq_along(chunks)) {
+#  fc  <- ee_qc_fc_for_codes_year(regions_fc, chunks[[i]], TARGET_YEAR)
+#  suf <- sprintf("chunk%03d", i)
+#  desc <- sprintf("%s_%s", PREFIX_BASE, suf)
+#  pfx  <- sprintf("%s_%s", PREFIX_BASE, suf)
+#  task <- .py_export_table_to_drive(
+#    fc,
+#    description = desc,
+#    folder      = EXPORT_FOLDER_NAME_FRAGMENT, # go to your usual EE folder
+#    prefix      = pfx,
+#    selectors   = reticulate::r_to_py(c(
+#     "a0","a1","ac","yr",
+#      "pop_total",
+#      "water_any_km2","water_perm_km2","water_any_share","water_perm_share",
+#      "shoreline_km","shore_dens",
+#      "pop_n500",
+#      "tmean","hot30","wind_p95","prcp","nl"
+#    ))
+#  )
+#  tasks <- c(tasks, list(task))
+#  Sys.sleep(0.3) # avoid request_id collisions
+#}
+#message("Started ", length(tasks), " export task(s).")
+
+# ------------------------------------------------------------
+# 2) Download to local once they appear in Drive
+# ------------------------------------------------------------
+#folder_dribble <- resolve_export_folder()
+# (You can re-run this line periodically until files appear)
+#download_prefix_to_local(folder_dribble, PREFIX_BASE, out_dir = local_export_dir)
+
+# ------------------------------------------------------------
+# 3) Collate, coerce types, and derive scorer inputs
+# ------------------------------------------------------------
+local_files <- list.files(local_export_dir, pattern = paste0("^", PREFIX_BASE, ".*\\.csv$"), full.names = TRUE)
+stopifnot(length(local_files) > 0)
+
+read_one <- function(p) suppressWarnings(readr::read_csv(p, show_col_types = FALSE)) %>% janitor::clean_names()
+df_new <- purrr::map_dfr(local_files, read_one)
+
+# Coerce core columns
+numify <- function(x) suppressWarnings(as.numeric(x))
+df_new <- df_new %>%
+  transmute(
+    a0 = as.character(a0),
+    a1 = as.character(a1),
+    adm1_code = as.character(ac),
+    year = as.integer(yr),
+    pop_total = numify(pop_total),
+    pop_n500  = numify(pop_n500),
+    water_any_share  = numify(water_any_share),
+    water_perm_share = numify(water_perm_share),
+    tmean = numify(tmean),
+    prcp  = numify(prcp),
+    nl    = numify(nl),
+    wind_p95 = numify(wind_p95)
+  )
+
+# Most recent year rows only (should all be TARGET_YEAR)
+df_new <- df_new %>% filter(year == TARGET_YEAR)
+
+# ------------------------------------------------------------
+# 4) Ensure we have a portable scorer; build if missing
+# ------------------------------------------------------------
+ensure_portable_scorer <- function() {
+  have_all <- exists("cv_en") && exists("S_t") && exists("S_prcp") && exists("S_logp")
+  if (have_all) return(invisible(NULL))
+  
+  message("Portable scorer not found; training from current dat_joined (Between + splines)…")
+  between_en <- dat_joined %>%
+    mutate(
+      log1p_pop_n500 = log1p(pop_n500),
+      nearwater_share = pmin(1, pmax(0, pop_n500 / pmax(pop_total, 1e-9))),
+      water_perm_ratio = safe_div(water_perm_share, pmax(water_any_share, 1e-9))
+    ) %>%
+    group_by(a0, adm1_code) %>%
+    summarise(
+      y  = mean(y),
+      tmean  = mean(tmean),
+      prcp   = mean(prcp, na.rm = TRUE),
+      nl     = mean(nl),
+      wind_p95 = mean(wind_p95),
+      log1p_pop_n500 = mean(log1p_pop_n500, na.rm = TRUE),
+      nearwater_share = mean(nearwater_share, na.rm = TRUE),
+      water_perm_ratio = mean(water_perm_ratio, na.rm = TRUE),
+      .groups = "drop"
+    ) %>% tidyr::drop_na()
+  
+  # Build specs + design
+  assign("S_t",    {basis <- ns(between_en$tmean,  df = 4); list(type="spline", df=4, knots=attr(basis,"knots"), Boundary.knots=attr(basis,"Boundary.knots"), intercept=isTRUE(attr(basis,"intercept")) )}, envir = .GlobalEnv)
+  assign("S_prcp", {basis <- ns(between_en$prcp,   df = 4); list(type="spline", df=4, knots=attr(basis,"knots"), Boundary.knots=attr(basis,"Boundary.knots"), intercept=isTRUE(attr(basis,"intercept")) )}, envir = .GlobalEnv)
+  assign("S_logp", {basis <- ns(between_en$log1p_pop_n500, df = 4); list(type="spline", df=4, knots=attr(basis,"knots"), Boundary.knots=attr(basis,"Boundary.knots"), intercept=isTRUE(attr(basis,"intercept")) )}, envir = .GlobalEnv)
+  
+  apply_spec <- function(x, spec) {
+    if (is.list(spec) && identical(spec$type, "spline")) {
+      return(ns(x, df = spec$df, knots = spec$knots, Boundary.knots = spec$Boundary.knots, intercept = spec$intercept))
+    } else {
+      return(matrix(x, ncol = 1))
+    }
+  }
+  
+  X_en <- cbind(
+    apply_spec(between_en$tmean,  get("S_t",    envir = .GlobalEnv)),
+    apply_spec(between_en$prcp,   get("S_prcp", envir = .GlobalEnv)),
+    apply_spec(between_en$log1p_pop_n500, get("S_logp", envir = .GlobalEnv)),
+    nl               = between_en$nl,
+    wind_p95         = between_en$wind_p95,
+    nearwater_share  = between_en$nearwater_share,
+    water_perm_ratio = between_en$water_perm_ratio
+  )
+  y_en <- between_en$y
+  
+  # Country-blocked CV (LOCO)
+  set.seed(1)
+  cid      <- as.integer(as.factor(between_en$a0))
+  fold_map <- sample.int(5, length(unique(cid)), replace = TRUE)
+  foldid   <- fold_map[cid]
+  
+  set.seed(42)
+  cv_en_local <- cv.glmnet(X_en, y_en, alpha = 0.5, family = "gaussian",
+                           standardize = TRUE, foldid = foldid)
+  assign("cv_en", cv_en_local, envir = .GlobalEnv)
+  message("[Portable scorer] LOCO RMSE (log-rate): ", signif(sqrt(min(cv_en_local$cvm)), 3))
+}
+
+ensure_portable_scorer()
+
+# Reusable apply_spec using global specs
+apply_spec <- function(x, spec) {
+  if (is.list(spec) && identical(spec$type, "spline")) {
+    ns(x, df = spec$df, knots = spec$knots, Boundary.knots = spec$Boundary.knots, intercept = spec$intercept)
+  } else {
+    matrix(x, ncol = 1)
+  }
+}
+
+# Scorer
+score_new_regions <- function(new_df) {
+  stopifnot(all(c("tmean","prcp","nl","wind_p95",
+                  "pop_n500","pop_total","water_any_share","water_perm_share") %in% names(new_df)))
+  new_df <- new_df %>%
+    mutate(
+      log1p_pop_n500 = log1p(pop_n500),
+      nearwater_share = pmin(1, pmax(0, pop_n500 / pmax(pop_total, 1e-9))),
+      water_perm_ratio = safe_div(water_perm_share, pmax(water_any_share, 1e-9))
+    )
+  
+  X_new <- cbind(
+    apply_spec(new_df$tmean,  get("S_t",    envir = .GlobalEnv)),
+    apply_spec(new_df$prcp,   get("S_prcp", envir = .GlobalEnv)),
+    apply_spec(new_df$log1p_pop_n500, get("S_logp", envir = .GlobalEnv)),
+    nl               = new_df$nl,
+    wind_p95         = new_df$wind_p95,
+    nearwater_share  = new_df$nearwater_share,
+    water_perm_ratio = new_df$water_perm_ratio
+  )
+  
+  yhat_log <- as.numeric(predict(get("cv_en", envir = .GlobalEnv), newx = X_new, s = "lambda.min"))
+  tibble::as_tibble(new_df) %>%
+    mutate(pred_log_rate = yhat_log,
+           pred_rate_per100k = pmax(exp(pred_log_rate) - 1e-6, 0))
+}
+
+# ------------------------------------------------------------
+# 5) Predict drowning risk for UGA + PRY regions (2021)
+# ------------------------------------------------------------
+pred_tbl <- df_new %>%
+  group_by(a0, a1, adm1_code, year) %>%    # (rows should already be unique)
+  summarise(across(everything(), ~ mean(.x, na.rm = TRUE)), .groups = "drop") %>%
+  score_new_regions() %>%
+  arrange(a0, desc(pred_rate_per100k))
+
+cat("\n### Predictions (top 10 by country) ###\n")
+pred_tbl %>%
+  group_by(a0) %>%
+  slice_max(order_by = pred_rate_per100k, n = 50, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(a0, a1, year, pred_rate_per100k) %>%
+  mutate(pred_rate_per100k = round(pred_rate_per100k, 3)) %>%
+  print(n = 50)
+
+#cat("\n(Saved CSV for your convenience)\n")
+#out_csv <- file.path(local_export_dir, sprintf("%s_predictions_%s.csv", PREFIX_BASE, format(Sys.time(), "%Y%m%d_%H%M")))
+#readr::write_csv(pred_tbl, out_csv)
+#cat(out_csv, "\n")
+
+##############################################################################
+## Examining accuracy of model (benchmark against GBD)
+##############################################################################
+
+# =========================
+# 1) Prepare evaluation table
+# =========================
+stopifnot(exists("pred_tbl"))  # from your scorer output
+
+eval_tbl <- pred_tbl %>%
+  # ensure we have pop weights; if missing, fall back to equal weights with a warning
+  mutate(w = if ("pop_total" %in% names(.)) pmax(pop_total, 0) else {
+    message("WARNING: pop_total not found in pred_tbl; using equal weights.")
+    1
+  })
+
+country_pred <- eval_tbl %>%
+  group_by(a0, year) %>%
+  summarise(
+    n_units    = n(),
+    pred_mean  = mean(pred_rate_per100k, na.rm = TRUE),
+    pred_wmean = sum(pred_rate_per100k * w, na.rm = TRUE) / sum(w, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# =========================
+# 2) GBD "truth" (fill with the definition that matches your training)
+#    NOTE: Your modelling used Age-standardized rates. The values below are what you pasted ("All ages").
+#    If you have age-standardized country rates, put them in gbd_rate here instead for apples-to-apples.
+# =========================
+gbd_truth <- tibble::tribble(
+  ~a0,       ~year, ~gbd_rate,   ~note,
+  "Uganda",   2021L, 3.85,       "GBD: All ages (you pasted)",
+  "Paraguay", 2021L, 2.23,       "GBD: All ages (you pasted)"
+)
+
+cmp <- country_pred %>%
+  inner_join(gbd_truth, by = c("a0","year")) %>%
+  mutate(
+    abs_err     = pred_wmean - gbd_rate,
+    abs_pct_err = 100 * abs(pred_wmean - gbd_rate) / gbd_rate
+  ) %>%
+  arrange(a0)
+
+cat("\n### Country-level accuracy (population-weighted) ###\n")
+print(cmp, n = nrow(cmp))
+
+# =========================
+# 3) Optional: per-country calibration
+#    Multiply each ADM2 prediction by a scalar so the weighted mean matches GBD.
+#    (Equivalent to adding a constant in log space.)
+# =========================
+cal_factors <- cmp %>%
+  transmute(a0, year, k = gbd_rate / pred_wmean)
+
+pred_tbl_cal <- pred_tbl %>%
+  inner_join(cal_factors, by = c("a0","year")) %>%
+  mutate(pred_rate_cal = pred_rate_per100k * k)
+
+# Re-check post-calibration weighted means = GBD
+check_cal <- pred_tbl_cal %>%
+  mutate(w = if ("pop_total" %in% names(.)) pmax(pop_total, 0) else 1) %>%
+  group_by(a0, year) %>%
+  summarise(
+    pred_wmean_cal = sum(pred_rate_cal * w, na.rm = TRUE) / sum(w, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  inner_join(gbd_truth, by = c("a0","year"))
+
+cat("\n### Post-calibration check (should match GBD) ###\n")
+print(check_cal, n = nrow(check_cal))
+
+# =========================
+# 4) Calibrated top-10 per country (optional)
+# =========================
+cat("\n### Calibrated top-10 (Uganda) ###\n")
+pred_tbl_cal %>% filter(a0 == "Uganda") %>%
+  arrange(desc(pred_rate_cal)) %>%
+  select(a1, year, pred_rate_cal) %>%
+  mutate(pred_rate_cal = round(pred_rate_cal, 3)) %>%
+  print(n = 10)
+
+cat("\n### Calibrated top-10 (Paraguay) ###\n")
+pred_tbl_cal %>% filter(a0 == "Paraguay") %>%
+  arrange(desc(pred_rate_cal)) %>%
+  select(a1, year, pred_rate_cal) %>%
+  mutate(pred_rate_cal = round(pred_rate_cal, 3)) %>%
+  print(n = 10)
+
+#######################################################################
+## Admin 1 mapping
+#######################################################################
+
+###############################################################################
+## Paraguay ADM1 choropleth (calibrated if available)
+## - Needs: pred_tbl_cal (preferred) or pred_tbl from your scorer section
+###############################################################################
+
+suppressPackageStartupMessages({
+  library(dplyr); library(sf); library(leaflet); library(geodata)
+  library(classInt); library(viridisLite)
+})
+
+# --- pick calibrated if present ---
+stopifnot(exists("pred_tbl") || exists("pred_tbl_cal"))
+pred_src <- if (exists("pred_tbl_cal")) "cal" else "raw"
+
+paraguay_pred <- {
+  if (pred_src == "cal") {
+    pred_tbl_cal %>%
+      filter(a0 == "Paraguay") %>%
+      select(a0, a1, adm1_code, year, pred_rate = pred_rate_cal)
+  } else {
+    pred_tbl %>%
+      filter(a0 == "Paraguay") %>%
+      select(a0, a1, adm1_code, year, pred_rate = pred_rate_per100k)
+  }
+} %>%
+  # ensure unique by ADM1
+  group_by(a1, adm1_code, year) %>%
+  summarise(pred_rate = mean(pred_rate, na.rm = TRUE), .groups = "drop")
+
+# ---- download ADM1 polygons (GADM) ----
+message("Downloading GADM L1 for Paraguay (first time only)…")
+g1 <- geodata::gadm(country = "Paraguay", level = 1, path = tempdir()) |> sf::st_as_sf()
+
+# ---- name canonicalizer ----
+canon <- function(x){
+  x <- tolower(trimws(as.character(x)))
+  if (requireNamespace("stringi", quietly = TRUE))
+    x <- stringi::stri_trans_general(x, "Latin-ASCII")
+  x <- gsub("[^a-z0-9 ]+", " ", x)
+  x <- gsub("\\s+", " ", x)
+  # drop generic admin words
+  x <- gsub("\\b(departamento|department|province|region|state|county|municipio|municipalidad|city)\\b", "", x)
+  gsub("\\s+", " ", trimws(x))
+}
+
+# ---- build keys & join (ADM1 only) ----
+gadm_keys <- g1 %>%
+  transmute(geometry, NAME_1 = as.character(NAME_1), k1 = canon(NAME_1))
+
+pred_keys <- paraguay_pred %>%
+  mutate(k1 = canon(a1)) %>%
+  # collapse duplicates (e.g., minor naming variants)
+  group_by(k1) %>%
+  summarise(pred_rate = mean(pred_rate, na.rm = TRUE), .groups = "drop")
+
+j1 <- gadm_keys %>% left_join(pred_keys, by = "k1")
+
+# ---- quick match report ----
+n_ok  <- sum(!is.na(j1$pred_rate))
+n_tot <- nrow(j1)
+message("Matched ADM1 polygons: ", n_ok, "/", n_tot)
+
+if (n_ok == 0L) stop("No ADM1 polygons matched. Check a1 names in predictions.")
+
+# any prediction names that didn’t match any polygon?
+unmatched <- paraguay_pred %>%
+  mutate(k1 = canon(a1)) %>%
+  anti_join(distinct(gadm_keys, k1), by = "k1") %>%
+  distinct(a1)
+if (nrow(unmatched)) {
+  message("Unmatched prediction names (up to 15):")
+  print(head(unmatched, 15))
+}
+
+# ---- map palette & labels ----
+vals <- j1$pred_rate
+brks <- classInt::classIntervals(vals[is.finite(vals)], n = 6, style = "quantile")$brks
+pal  <- leaflet::colorBin(viridisLite::viridis(6), domain = vals, bins = brks, pretty = FALSE)
+
+lab  <- sprintf("<b>%s</b><br/>Rate: %s /100k",
+                g1$NAME_1,
+                ifelse(is.na(j1$pred_rate), "NA", sprintf("%.2f", j1$pred_rate)))
+
+# bbox numerics (avoid [] inside pipes)
+bbx  <- sf::st_bbox(g1)
+xmin <- unname(bbx[["xmin"]]); xmax <- unname(bbx[["xmax"]])
+ymin <- unname(bbx[["ymin"]]); ymax <- unname(bbx[["ymax"]])
+
+# ---- leaflet choropleth ----
+m_pry_adm1 <- leaflet::leaflet(options = leaflet::leafletOptions(minZoom = 4)) %>%
+  leaflet::addProviderTiles("CartoDB.Positron") %>%
+  leaflet::addPolygons(
+    data = sf::st_as_sf(dplyr::bind_cols(g1, j1["pred_rate"])),
+    fillColor  = ~pal(pred_rate),
+    fillOpacity = 0.8,
+    color = "#555555", weight = 0.9, opacity = 1,
+    label = lapply(lab, htmltools::HTML),
+    group = if (pred_src == "cal") "Predicted rate (ADM1, calibrated)"
+    else "Predicted rate (ADM1)"
+  ) %>%
+  leaflet::addLegend("bottomright", pal = pal, values = vals,
+                     title = if (pred_src == "cal")
+                       "Predicted rate /100k (calibrated)"
+                     else "Predicted rate /100k",
+                     opacity = 0.9) %>%
+  leaflet::fitBounds(xmin, ymin, xmax, ymax)
+
+m_pry_adm1
+
+## Static plot
+
+###############################################################################
+## Paraguay ADM1 – static choropleth (calibrated if available)
+###############################################################################
+
+suppressPackageStartupMessages({
+  library(dplyr); library(sf); library(geodata); library(ggplot2)
+  library(classInt); library(viridisLite)
+})
+
+# Pick calibrated predictions if present
+stopifnot(exists("pred_tbl") || exists("pred_tbl_cal"))
+pred_src <- if (exists("pred_tbl_cal")) "cal" else "raw"
+
+paraguay_pred <- {
+  if (pred_src == "cal") {
+    pred_tbl_cal %>%
+      dplyr::filter(a0 == "Paraguay") %>%
+      dplyr::select(a1, adm1_code, year, pred_rate = pred_rate_cal)
+  } else {
+    pred_tbl %>%
+      dplyr::filter(a0 == "Paraguay") %>%
+      dplyr::select(a1, adm1_code, year, pred_rate = pred_rate_per100k)
+  }
+} %>%
+  group_by(a1, adm1_code, year) %>%
+  summarise(pred_rate = mean(pred_rate, na.rm = TRUE), .groups = "drop")
+
+# Get ADM1 polygons (GADM)
+message("Downloading GADM L1 for Paraguay (first time only)…")
+g1 <- geodata::gadm(country = "Paraguay", level = 1, path = tempdir()) |> sf::st_as_sf()
+
+# Name canonicalizer to improve matching
+canon <- function(x){
+  x <- tolower(trimws(as.character(x)))
+  if (requireNamespace("stringi", quietly = TRUE))
+    x <- stringi::stri_trans_general(x, "Latin-ASCII")
+  x <- gsub("[^a-z0-9 ]+", " ", x)
+  x <- gsub("\\s+", " ", x)
+  x <- gsub("\\b(departamento|department|province|region|state|county|municipio|municipalidad|city)\\b", "", x)
+  gsub("\\s+", " ", trimws(x))
+}
+
+# Build join keys (ADM1 only)
+gadm_keys <- g1 %>%
+  transmute(geometry, NAME_1 = as.character(NAME_1), k1 = canon(NAME_1))
+
+pred_keys <- paraguay_pred %>%
+  mutate(k1 = canon(a1)) %>%
+  group_by(k1) %>%                        # collapse any dup names
+  summarise(pred_rate = mean(pred_rate, na.rm = TRUE), .groups = "drop")
+
+# Join and report
+j1 <- gadm_keys %>% left_join(pred_keys, by = "k1")
+n_ok  <- sum(!is.na(j1$pred_rate))
+n_tot <- nrow(j1)
+message("Matched ADM1 polygons: ", n_ok, "/", n_tot)
+if (n_ok == 0L) stop("No ADM1 polygons matched. Check the ADM1 names in your predictions.")
+
+unmatched <- paraguay_pred %>%
+  mutate(k1 = canon(a1)) %>%
+  anti_join(distinct(gadm_keys, k1), by = "k1") %>%
+  distinct(a1)
+if (nrow(unmatched)) {
+  message("Unmatched prediction names (up to 15):")
+  print(head(unmatched, 15))
+}
+
+# Merge back to geometry
+map_sf <- sf::st_as_sf(dplyr::bind_cols(g1, j1["pred_rate"]))
+
+# Make quantile bins for a discrete legend (nice for static figures)
+vals <- map_sf$pred_rate
+vals_ok <- vals[is.finite(vals)]
+brks <- classInt::classIntervals(vals_ok, n = 6, style = "quantile")$brks
+map_sf$bin <- cut(vals, breaks = brks, include.lowest = TRUE, dig.lab = 6)
+
+# Label points (optional)
+label_pts <- sf::st_point_on_surface(map_sf)
+
+# Plot (static)
+
+title_txt <- if (pred_src == "cal") {
+  "Predicted drowning rate (calibrated), Paraguay — ADM1"
+} else {
+  "Predicted drowning rate, Paraguay — ADM1"
+}
+
+
+p <- ggplot() +
+  geom_sf(data = map_sf, aes(fill = bin), color = "#555555", size = 0.3) +
+  # optional labels: comment out if cluttered
+  # geom_sf_text(data = label_pts,
+  #              aes(label = NAME_1),
+  #              size = 2.8, color = "black", check_overlap = TRUE) +
+  scale_fill_viridis_d(option = "viridis", na.value = "grey90",
+                       name = "Predicted rate\n(per 100k)") +
+  labs(title = title_txt,
+       subtitle = "Quantile bins (6). Grey = no match/no prediction.",
+       caption  = "Data: EE features + portable scorer; Boundaries: GADM v4.1") +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = "right",
+    plot.title = element_text(face = "bold")
+  )
+
+print(p)
+
+# Optionally save to file
+# ggsave("paraguay_adm1_predicted_rate.png", p, width = 7.5, height = 7, dpi = 300)
+# ggsave("paraguay_adm1_predicted_rate.pdf", p, width = 7.5, height = 7)
+
+p <- ggplot() +
+  geom_sf(data = map_sf, aes(fill = pred_rate), color = "#555", size = 0.3) +
+  scale_fill_viridis_c(option = "viridis", na.value = "grey90",
+                       name = "Predicted rate\n(per 100k)")
+
+###############################################################################
+## Predicting at ADM2 and neighbourhood level
+###############################################################################
+
+###############################################################################
+## EE → Drive → Local → Score for TWO countries (ADM2 + City grid)
+## Countries: Equatorial Guinea, Paraguay
+## Cities:    Malabo (GQ), Asunción (PY)
+## - Requires: ee_qc_mapper(), .py_export_table_to_drive(), dat_joined (for scorer)
+###############################################################################
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(purrr); library(stringr)
+  library(readr); library(janitor)
+  library(googledrive)
+  library(reticulate)
+  library(glmnet); library(splines)
+})
+
+`%||%` <- function(x, y) if (is.null(x) || length(x) == 0) y else x
+safe_div <- function(a, b, eps = 1e-9) a / pmax(b, eps)
+
+# ===========================
+# User params
+# ===========================
+PROJECT_ID   <- "india-surface-water"
+TARGET_YEAR  <- 2021L
+
+COUNTRIES    <- c("Equatorial Guinea", "Paraguay")
+
+# City AOIs (center lon/lat in WGS84, square AOI with radius_km half-width)
+city_aoi <- tibble::tribble(
+  ~country,            ~city,      ~lon,       ~lat,    ~radius_km, ~cell_km,
+  "Equatorial Guinea", "Malabo",    8.7833,     3.7500,  25,         4,
+  "Paraguay",          "Asuncion", -57.5759,  -25.2637,  25,         4
+)
+
+# Drive folder for exports (same fragment you’ve used)
+EXPORT_FOLDER_NAME_FRAGMENT <- "ee_drowning_exports"
+FOLDER_ID   <- NULL  # if you know it, put it here to skip search
+
+# Local destination (already used in your project)
+local_export_dir <- "C:/Users/ryan_/Documents/R/india-surface-water/ee_exports"
+dir.create(local_export_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Build standardized prefixes
+pfx_adm2 <- function(country) sprintf("qc_ADM2_%s_y%04d", gsub("\\s+","_", country), TARGET_YEAR)
+pfx_city <- function(city)    sprintf("qc_CITY_%s_y%04d", gsub("\\s+","_", city),    TARGET_YEAR)
+
+# ===========================
+# Preconditions
+# ===========================
+if (!exists("ee_qc_mapper")) stop("ee_qc_mapper not found – please source your EE QC mapper first.")
+if (!exists(".py_export_table_to_drive")) stop(".py_export_table_to_drive not found – run your ensure_py_exporter() helper.")
+stopifnot(exists("dat_joined"))  # needed to train the portable scorer below
+
+# Initialize EE (Python) if needed
+if (!exists("ee")) {
+  ee <- import("ee", delay_load = FALSE)
+  ee$Initialize(project = PROJECT_ID)
+  ee$data$setDeadline(1800000L)
+}
+
+# ===========================
+# Drive helpers
+# ===========================
+resolve_export_folder <- function(folder_id = FOLDER_ID, fragment = EXPORT_FOLDER_NAME_FRAGMENT) {
+  if (!is.null(folder_id) && nzchar(folder_id)) {
+    dr <- tryCatch(googledrive::drive_get(googledrive::as_id(folder_id)),
+                   error = function(e) NULL)
+    if (!is.null(dr) && nrow(dr) == 1) return(dr)
+  }
+  cand <- tryCatch(
+    googledrive::drive_find(
+      q = sprintf("mimeType = 'application/vnd.google-apps.folder' and name contains '%s'", fragment),
+      type = "folder", n_max = 50),
+    error = function(e) NULL
+  )
+  if (is.null(cand) || !nrow(cand)) stop("Could not find a Drive folder containing: ", fragment)
+  cand[1, ]
+}
+
+drive_list_prefix <- function(folder_dribble, prefix) {
+  files <- googledrive::drive_find(q = sprintf("'%s' in parents and trashed = false", folder_dribble$id),
+                                   n_max = 2000)
+  if (!nrow(files)) return(tibble::tibble())
+  files %>% filter(grepl(paste0("^", prefix, ".*\\.csv$"), name)) %>%
+    select(name, id, drive_resource)
+}
+
+download_prefix_to_local <- function(folder_dribble, prefix, out_dir = local_export_dir) {
+  df <- drive_list_prefix(folder_dribble, prefix)
+  if (!nrow(df)) { message("No matching CSVs found for prefix: ", prefix); return(invisible(NULL)) }
+  message("Found ", nrow(df), " file(s) for prefix ", prefix, ". Downloading…")
+  for (i in seq_len(nrow(df))) {
+    out <- file.path(out_dir, df$name[i])
+    if (!file.exists(out)) {
+      googledrive::drive_download(file = df$id[i], path = out, overwrite = FALSE)
+    }
+  }
+  invisible(TRUE)
+}
+
+# ===========================
+# Portable scorer (Between + splines via Elastic Net)
+# ===========================
+ensure_portable_scorer <- function() {
+  have_all <- exists("cv_en") && exists("S_t") && exists("S_prcp") && exists("S_logp")
+  if (have_all) return(invisible(NULL))
+  message("Training portable scorer from current dat_joined (Between + splines)…")
+  between_en <- dat_joined %>%
+    mutate(
+      log1p_pop_n500 = log1p(pop_n500),
+      nearwater_share = pmin(1, pmax(0, pop_n500 / pmax(pop_total, 1e-9))),
+      water_perm_ratio = safe_div(water_perm_share, pmax(water_any_share, 1e-9))
+    ) %>%
+    group_by(a0, adm1_code) %>%
+    summarise(
+      y  = mean(y),
+      tmean  = mean(tmean),
+      prcp   = mean(prcp, na.rm = TRUE),
+      nl     = mean(nl),
+      wind_p95 = mean(wind_p95),
+      log1p_pop_n500 = mean(log1p_pop_n500, na.rm = TRUE),
+      nearwater_share = mean(nearwater_share, na.rm = TRUE),
+      water_perm_ratio = mean(water_perm_ratio, na.rm = TRUE),
+      .groups = "drop"
+    ) %>% tidyr::drop_na()
+  # spline specs
+  assign("S_t",    {b <- ns(between_en$tmean,  df = 4); list(type="spline", df=4, knots=attr(b,"knots"), Boundary.knots=attr(b,"Boundary.knots"), intercept=isTRUE(attr(b,"intercept")))}, envir = .GlobalEnv)
+  assign("S_prcp", {b <- ns(between_en$prcp,   df = 4); list(type="spline", df=4, knots=attr(b,"knots"), Boundary.knots=attr(b,"Boundary.knots"), intercept=isTRUE(attr(b,"intercept")))}, envir = .GlobalEnv)
+  assign("S_logp", {b <- ns(between_en$log1p_pop_n500, df = 4); list(type="spline", df=4, knots=attr(b,"knots"), Boundary.knots=attr(b,"Boundary.knots"), intercept=isTRUE(attr(b,"intercept")))}, envir = .GlobalEnv)
+  apply_spec <- function(x, spec) if (is.list(spec) && identical(spec$type, "spline")) ns(x, df = spec$df, knots = spec$knots, Boundary.knots = spec$Boundary.knots, intercept = spec$intercept) else matrix(x, ncol = 1)
+  X_en <- cbind(
+    apply_spec(between_en$tmean,  get("S_t", envir=.GlobalEnv)),
+    apply_spec(between_en$prcp,   get("S_prcp", envir=.GlobalEnv)),
+    apply_spec(between_en$log1p_pop_n500, get("S_logp", envir=.GlobalEnv)),
+    nl               = between_en$nl,
+    wind_p95         = between_en$wind_p95,
+    nearwater_share  = between_en$nearwater_share,
+    water_perm_ratio = between_en$water_perm_ratio
+  )
+  y_en <- between_en$y
+  # LOCO CV
+  set.seed(1)
+  cid      <- as.integer(as.factor(between_en$a0))
+  fold_map <- sample.int(5, length(unique(cid)), replace = TRUE)
+  foldid   <- fold_map[cid]
+  set.seed(42)
+  cv_en_local <- cv.glmnet(X_en, y_en, alpha = 0.5, family = "gaussian",
+                           standardize = TRUE, foldid = foldid)
+  assign("cv_en", cv_en_local, envir = .GlobalEnv)
+  message("[Portable scorer] LOCO RMSE (log-rate): ", signif(sqrt(min(cv_en_local$cvm)), 3))
+}
+ensure_portable_scorer()
+
+apply_spec <- function(x, spec) {
+  if (is.list(spec) && identical(spec$type, "spline")) {
+    ns(x, df = spec$df, knots = spec$knots, Boundary.knots = spec$Boundary.knots, intercept = spec$intercept)
+  } else matrix(x, ncol = 1)
+}
+
+score_new_regions <- function(new_df) {
+  stopifnot(all(c("tmean","prcp","nl","wind_p95",
+                  "pop_n500","pop_total","water_any_share","water_perm_share") %in% names(new_df)))
+  new_df <- new_df %>%
+    mutate(
+      log1p_pop_n500 = log1p(pop_n500),
+      nearwater_share = pmin(1, pmax(0, pop_n500 / pmax(pop_total, 1e-9))),
+      water_perm_ratio = safe_div(water_perm_share, pmax(water_any_share, 1e-9))
+    )
+  X_new <- cbind(
+    apply_spec(new_df$tmean,  get("S_t", envir=.GlobalEnv)),
+    apply_spec(new_df$prcp,   get("S_prcp", envir=.GlobalEnv)),
+    apply_spec(new_df$log1p_pop_n500, get("S_logp", envir=.GlobalEnv)),
+    nl               = new_df$nl,
+    wind_p95         = new_df$wind_p95,
+    nearwater_share  = new_df$nearwater_share,
+    water_perm_ratio = new_df$water_perm_ratio
+  )
+  yhat_log <- as.numeric(predict(get("cv_en", envir=.GlobalEnv), newx = X_new, s = "lambda.min"))
+  tibble::as_tibble(new_df) %>%
+    mutate(pred_log_rate = yhat_log,
+           pred_rate_per100k = pmax(exp(pred_log_rate) - 1e-6, 0))
+}
+
+# ===========================
+# A) ADM2 export for a country
+# ===========================
+ee_adm2_for_country <- function(country_name) {
+  ee$FeatureCollection("FAO/GAUL/2015/level2")$
+    filter(ee$Filter$eq("ADM0_NAME", country_name))$
+    map(function(f) {
+      f <- ee$Feature(f)
+      a1 <- ee$String(f$get("ADM1_NAME"))
+      a2 <- ee$String(f$get("ADM2_NAME"))
+      ac <- ee$String(ee$Number(f$get("ADM2_CODE"))$format())
+      f$set(list(
+        adm1_code = ac, adm1_name = a2, adm0_name = ee$String(country_name),
+        a0 = ee$String(country_name),
+        a1 = a1$cat(ee$String(" | "))$cat(a2),
+        ac = ac, yr = TARGET_YEAR
+      ))
+    })
+}
+
+run_adm2_export <- function(country_name, prefix_base) {
+  fc <- ee_adm2_for_country(country_name)
+  n  <- tryCatch(fc$size()$getInfo(), error=function(e) 0)
+  message("ADM2 regions in ", country_name, ": ", n)
+  stopifnot(n > 0)
+  codes <- reticulate::py_to_r(fc$aggregate_array("ac")$getInfo())
+  REGIONS_PER_CHUNK <- 100L
+  chunks <- split(codes, ceiling(seq_along(codes)/REGIONS_PER_CHUNK))
+  for (i in seq_along(chunks)) {
+    subfc <- fc$filter(ee$Filter$inList("ac", ee$List(as.list(chunks[[i]]))))
+    mfc   <- subfc$map(ee_qc_mapper(as.integer(TARGET_YEAR)))$
+      map(function(f) ee$Feature(NULL, ee$Feature(f)$toDictionary()))
+    pfx <- sprintf("%s_chunk%03d", prefix_base, i)
+    .py_export_table_to_drive(
+      mfc,
+      description = pfx,
+      folder      = EXPORT_FOLDER_NAME_FRAGMENT,
+      prefix      = pfx,
+      selectors   = reticulate::r_to_py(c(
+        "a0","a1","ac","yr",
+        "pop_total",
+        "water_any_km2","water_perm_km2","water_any_share","water_perm_share",
+        "shoreline_km","shore_dens",
+        "pop_n500","tmean","hot30","wind_p95","prcp","nl"
+      ))
+    )
+    Sys.sleep(0.3)
+  }
+  message("Started ", length(chunks), " ADM2 export task(s) for ", country_name, ".")
+}
+
+# ===========================
+# B) City grid export (neighbourhood-like)
+# ===========================
+deg_per_km_lat <- function() 1/111.32
+deg_per_km_lon <- function(lat) 1/(111.32 * cos(lat*pi/180))
+
+ee_city_grid_fc <- function(city_name, center_lon, center_lat, radius_km = 20, cell_km = 4) {
+  dlat <- deg_per_km_lat()
+  dlon <- deg_per_km_lon(center_lat)
+  half_lat_deg <- radius_km * dlat
+  half_lon_deg <- radius_km * dlon
+  west  <- center_lon - half_lon_deg
+  east  <- center_lon + half_lon_deg
+  south <- center_lat - half_lat_deg
+  north <- center_lat + half_lat_deg
+  ncols <- max(1L, ceiling((2*radius_km)/cell_km))
+  nrows <- max(1L, ceiling((2*radius_km)/cell_km))
+  step_lat <- cell_km * dlat
+  step_lon <- cell_km * dlon
+  cols <- ee$List$sequence(0L, as.integer(ncols-1L))
+  rows <- ee$List$sequence(0L, as.integer(nrows-1L))
+  cells <- rows$map(reticulate::py_func(function(r){
+    r <- ee$Number(r)
+    lat_s <- ee$Number(south)$add(r$multiply(step_lat))
+    lat_n <- lat_s$add(step_lat)
+    cols$map(reticulate::py_func(function(c){
+      c <- ee$Number(c)
+      lon_w <- ee$Number(west)$add(c$multiply(step_lon))
+      lon_e <- lon_w$add(step_lon)
+      geom <- ee$Geometry$Rectangle(list(lon_w, lat_s, lon_e, lat_n), NULL, FALSE)
+      id   <- ee$String("GRID_")$cat(ee$String(city_name))$
+        cat(ee$String("_r"))$cat(r$format())$
+        cat(ee$String("_c"))$cat(c$format())
+      ee$Feature(geom, list(
+        a0 = ee$String(city_name),
+        a1 = ee$String(city_name)$cat(ee$String(" grid")),
+        ac = id, yr = TARGET_YEAR,
+        adm1_code = id, adm1_name = id, adm0_name = ee$String(city_name)
+      ))
+    }))
+  }))$flatten()
+  ee$FeatureCollection(cells)
+}
+
+run_city_grid_export <- function(city_name, center_lon, center_lat, radius_km, cell_km, prefix_base) {
+  grid_fc <- ee_city_grid_fc(city_name, center_lon, center_lat, radius_km, cell_km)
+  n <- tryCatch(grid_fc$size()$getInfo(), error=function(e) 0)
+  message("Grid cells for ", city_name, ": ", n)
+  stopifnot(n > 0)
+  mfc <- grid_fc$map(ee_qc_mapper(as.integer(TARGET_YEAR)))$
+    map(function(f) ee$Feature(NULL, ee$Feature(f)$toDictionary()))
+  .py_export_table_to_drive(
+    mfc,
+    description = prefix_base,
+    folder      = EXPORT_FOLDER_NAME_FRAGMENT,
+    prefix      = prefix_base,
+    selectors   = reticulate::r_to_py(c(
+      "a0","a1","ac","yr",
+      "pop_total",
+      "water_any_km2","water_perm_km2","water_any_share","water_perm_share",
+      "shoreline_km","shore_dens",
+      "pop_n500","tmean","hot30","wind_p95","prcp","nl"
+    ))
+  )
+  message("Started 1 city-grid export task for ", city_name, ".")
+}
+
+# ===========================
+# 1) Kick off exports for BOTH countries
+# ===========================
+# ADM2
+#walk(COUNTRIES, ~ run_adm2_export(.x, pfx_adm2(.x)))
+
+# City grids
+#pwalk(
+#  city_aoi %>% select(city, lon, lat, radius_km, cell_km) %>% as.list(),
+#  function(city, lon, lat, radius_km, cell_km) {
+#    run_city_grid_export(city, as.numeric(lon), as.numeric(lat), radius_km, cell_km, pfx_city(city))
+#  }
+#)
+
+# ===========================
+# 2) Download results (re-run these until files appear)
+# ===========================
+# folder_dribble <- resolve_export_folder()
+# # ADM2 prefixes for both countries
+# walk(COUNTRIES, ~ download_prefix_to_local(folder_dribble, pfx_adm2(.x), out_dir = local_export_dir))
+# # City prefixes for both cities
+# walk(city_aoi$city, ~ download_prefix_to_local(folder_dribble, pfx_city(.x), out_dir = local_export_dir))
+
+# ===========================
+# 3) Collate & SCORE (optional now; handy before plotting)
+# ===========================
+read_one <- function(p) suppressWarnings(readr::read_csv(p, show_col_types = FALSE)) %>% janitor::clean_names()
+
+score_prefix <- function(prefix_label) {
+  fns <- list.files(local_export_dir, pattern = paste0("^", prefix_label, ".*\\.csv$"), full.names = TRUE)
+  if (!length(fns)) { message("No local CSVs for ", prefix_label); return(invisible(NULL)) }
+  df <- purrr::map_dfr(fns, read_one) %>%
+    transmute(
+      a0 = as.character(a0),
+      a1 = as.character(a1),
+      adm1_code = as.character(ac),
+      year = as.integer(yr),
+      pop_total = as.numeric(pop_total),
+      pop_n500  = as.numeric(pop_n500),
+      water_any_share  = as.numeric(water_any_share),
+      water_perm_share = as.numeric(water_perm_share),
+      tmean = as.numeric(tmean),
+      prcp  = as.numeric(prcp),
+      nl    = as.numeric(nl),
+      wind_p95 = as.numeric(wind_p95)
+    ) %>% filter(year == TARGET_YEAR)
+  df %>%
+    group_by(a0, a1, adm1_code, year) %>%
+    summarise(across(everything(), ~ mean(.x, na.rm = TRUE)), .groups = "drop") %>%
+    score_new_regions() %>%
+    arrange(desc(pred_rate_per100k))
+}
+
+# Build all predictions (ADM2 + City), binding rows with a tag
+adm2_pred <- map_dfr(COUNTRIES, \(ctry) {
+  out <- score_prefix(pfx_adm2(ctry))
+  if (is.null(out)) tibble::tibble() else out
+})
+city_pred <- map_dfr(city_aoi$city, \(nm) {
+  out <- score_prefix(pfx_city(nm))
+  if (is.null(out)) tibble::tibble() else out
+})
+
+message("\n=== Preview: ADM2 top 10 per country ===")
+if (nrow(adm2_pred)) {
+  adm2_pred %>% group_by(a0) %>%
+    slice_max(order_by = pred_rate_per100k, n = 10, with_ties = FALSE) %>%
+    ungroup() %>%
+    select(a0, a1, year, pred_rate_per100k) %>%
+    mutate(pred_rate_per100k = round(pred_rate_per100k, 3)) %>%
+    print(n = 20)
+} else message("No ADM2 predictions yet (download may still be running).")
+
+message("\n=== Preview: City grid (top 15 cells) ===")
+if (nrow(city_pred)) {
+  city_pred %>% group_by(a0) %>%
+    slice_max(order_by = pred_rate_per100k, n = 15, with_ties = FALSE) %>%
+    ungroup() %>%
+    select(a0, adm1_code, year, pred_rate_per100k) %>%
+    mutate(pred_rate_per100k = round(pred_rate_per100k, 3)) %>%
+    print(n = 30)
+} else message("No city-grid predictions yet (download may still be running).")
+
+###############################################################################
+## ADM2 (Paraguay) + City maps (Asunción, Malabo) with OSM water/roads
+## Needs: adm2_pred, city_pred, TARGET_YEAR defined earlier; packages below.
+###############################################################################
+###############################################################################
+## Paraguay ADM2 + City maps (Asunción, Malabo) with roads & water
+## Fixes: numeric fitBounds(), tile fallback, robust ADM2 join
+###############################################################################
+###############################################################################
+## Paraguay ADM2 (stronger matching + audit)  +  Static city map cropped to AOI
+## - Needs: adm2_pred, city_pred, TARGET_YEAR (defaults to 2021 if missing)
+###############################################################################
+###############################################################################
+## Paraguay ADM2 (stronger matching + audit) + City static maps (cropped, blended)
+###############################################################################
+
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(stringr)
+  library(sf); library(geodata); library(osmdata); library(ggplot2)
+  library(viridisLite); library(leaflet); library(htmltools)
+})
+
+`%||%` <- function(x, y) if (is.null(x) || length(x) == 0) y else x
+
+# ---------- Palette for leaflet ----------
+pal_from_vals <- function(x, n = 6) {
+  v <- x[is.finite(x)]
+  if (!length(v)) leaflet::colorNumeric("viridis", domain = c(0,1), na.color = "transparent")
+  else leaflet::colorNumeric("viridis", domain = range(v, na.rm = TRUE), na.color = "transparent")
+}
+
+# ---------- OSM fetchers (roads + water) ----------
+get_osm_layers <- function(bbx, type = c("water","roads")) {
+  type <- match.arg(type)
+  q <- opq(bbox = c(bbx["xmin"], bbx["ymin"], bbx["xmax"], bbx["ymax"]))
+  if (type == "water") {
+    q1 <- add_osm_feature(q, key = "waterway", value = c("river","stream","canal"))
+    q2 <- add_osm_feature(opq(bbox = c(bbx["xmin"], bbx["ymin"], bbx["xmax"], bbx["ymax"])),
+                          key = "natural",   value = c("water","lake","reservoir"))
+    d1 <- tryCatch(osmdata_sf(q1), error = function(e) NULL)
+    d2 <- tryCatch(osmdata_sf(q2), error = function(e) NULL)
+    list(
+      sf1 = suppressWarnings(if (!is.null(d1) && !is.null(d1$osm_lines)) st_make_valid(d1$osm_lines) else NULL),
+      sf2 = suppressWarnings(if (!is.null(d2) && !is.null(d2$osm_polygons)) st_make_valid(d2$osm_polygons) else NULL)
+    )
+  } else {
+    q3 <- add_osm_feature(q, key = "highway", value = c("motorway","trunk","primary"))
+    d3 <- tryCatch(osmdata_sf(q3), error = function(e) NULL)
+    list(sf1 = suppressWarnings(if (!is.null(d3) && !is.null(d3$osm_lines)) st_make_valid(d3$osm_lines) else NULL))
+  }
+}
+
+# ---------- ID cleaners for city grids ----------
+clean_id <- function(s) {
+  s <- gsub("(r)([0-9]+)\\.0", "\\1\\2", s, perl = TRUE)
+  s <- gsub("(c)([0-9]+)\\.0", "\\1\\2", s, perl = TRUE)
+  s
+}
+normalize_city_ids <- function(df, city_name){
+  df %>%
+    mutate(adm1_code_norm = {
+      z <- clean_id(adm1_code)
+      gsub("^GRID_([^_]+)_", paste0("GRID_", city_name, "_"), z)
+    })
+}
+
+build_grid_from_bbox <- function(city_name, bbx, city_pred_city){
+  ids_clean <- clean_id(city_pred_city$adm1_code)
+  rc <- data.frame(
+    r = as.integer(stringr::str_match(ids_clean, "r([0-9]+)")[,2]),
+    c = as.integer(stringr::str_match(ids_clean, "c([0-9]+)")[,2])
+  )
+  rmax <- max(rc$r, na.rm = TRUE); cmax <- max(rc$c, na.rm = TRUE)
+  
+  xmin <- as.numeric(bbx[["xmin"]]); xmax <- as.numeric(bbx[["xmax"]])
+  ymin <- as.numeric(bbx[["ymin"]]); ymax <- as.numeric(bbx[["ymax"]])
+  
+  nrows <- rmax + 1L; ncols <- cmax + 1L
+  step_lon <- (xmax - xmin) / ncols; step_lat <- (ymax - ymin) / nrows
+  
+  polys <- vector("list", nrows * ncols); ids <- character(length(polys)); k <- 0L
+  for (r in 0:(nrows-1L)) {
+    lat_s <- ymin + r * step_lat; lat_n <- lat_s + step_lat
+    for (c in 0:(ncols-1L)) {
+      lon_w <- xmin + c * step_lon; lon_e <- lon_w + step_lon
+      k <- k + 1L
+      ring <- matrix(c(lon_w, lat_s, lon_e, lat_s, lon_e, lat_n, lon_w, lat_n, lon_w, lat_s),
+                     ncol = 2, byrow = TRUE)
+      polys[[k]] <- sf::st_polygon(list(ring))
+      ids[k]     <- sprintf("GRID_%s_r%d_c%d", city_name, r, c)
+    }
+  }
+  sf::st_sf(adm1_code = ids, geometry = sf::st_sfc(polys, crs = 4326))
+}
+
+# ---------- Canon + Paraguay title stripping ----------
+canon <- function(x){
+  x <- tolower(trimws(as.character(x)))
+  if (requireNamespace("stringi", quietly = TRUE)) x <- stringi::stri_trans_general(x, "Latin-ASCII")
+  x <- gsub("[^a-z0-9 ]+", " ", x)
+  gsub("\\s+", " ", x)
+}
+rm_titles_py <- function(x){
+  x <- tolower(x)
+  x <- stringr::str_replace_all(x,
+                                c("\\bdr\\.?\\b|\\bdoctor\\b" = "",
+                                  "\\bcnel\\.?\\b|\\bcoronel\\b" = "",
+                                  "\\bgral\\.?\\b|\\bgeneral\\b" = "",
+                                  "\\bpdte\\.?\\b|\\bpresidente\\b" = "",
+                                  "\\bmcal\\.?\\b|\\bmariscal\\b" = "",
+                                  "\\bcap\\.?\\b|\\bcapitan\\b" = ""))
+  x <- stringr::str_replace_all(x, c("\\bsta\\.?\\b" = "santa", "\\bsto\\.?\\b" = "santo"))
+  x <- stringr::str_replace_all(x, "ntra\\.?\\s*sra\\.?","nuestra senora")
+  gsub("-", " ", x)
+}
+norm_py <- function(x) canon(rm_titles_py(x))
+
+# ---------- Leaflet: Paraguay ADM2 with stronger matching + audits ----------
+make_adm2_map_paraguay <- function(adm2_pred, year = TARGET_YEAR) {
+  g2 <- geodata::gadm(country = "Paraguay", level = 2, path = tempdir()) %>% sf::st_as_sf()
+  
+  gadm_keys <- g2 %>%
+    dplyr::transmute(
+      geometry,
+      NAME_1 = as.character(NAME_1),
+      NAME_2 = as.character(NAME_2),
+      k1 = norm_py(NAME_1),
+      k2 = norm_py(NAME_2)
+    )
+  
+  pr <- adm2_pred %>% dplyr::filter(a0 == "Paraguay", year == !!year)
+  
+  has_pipe <- any(grepl("\\|", pr$a1 %||% ""))
+  pred_keys <- if (has_pipe) {
+    pr %>% dplyr::mutate(
+      ADM1_NAME = stringr::str_trim(stringr::str_split_fixed(a1, "\\|", 2)[,1]),
+      ADM2_NAME = stringr::str_trim(stringr::str_split_fixed(a1, "\\|", 2)[,2])
+    )
+  } else {
+    pr %>% dplyr::mutate(ADM1_NAME = NA_character_, ADM2_NAME = a1)
+  } %>%
+    dplyr::mutate(k1 = norm_py(ADM1_NAME), k2 = norm_py(ADM2_NAME))
+  
+  pred_k12 <- pred_keys %>%
+    dplyr::filter(!is.na(k1), nzchar(k1), !is.na(k2), nzchar(k2)) %>%
+    dplyr::group_by(k1, k2) %>%
+    dplyr::summarise(pred_rate_per100k = mean(pred_rate_per100k, na.rm = TRUE), .groups = "drop")
+  
+  pred_k2  <- pred_keys %>%
+    dplyr::filter(!is.na(k2), nzchar(k2)) %>%
+    dplyr::group_by(k2) %>%
+    dplyr::summarise(pred_rate_per100k_k2 = mean(pred_rate_per100k, na.rm = TRUE), .groups = "drop")
+  
+  j1  <- dplyr::left_join(gadm_keys, pred_k12, by = c("k1","k2"))
+  j2  <- dplyr::left_join(j1, pred_k2, by = "k2")
+  j2$pred_rate_per100k <- dplyr::coalesce(j2$pred_rate_per100k, j2$pred_rate_per100k_k2)
+  j2$match_mode <- dplyr::case_when(
+    !is.na(j1$pred_rate_per100k)                             ~ "adm1+adm2",
+    is.na(j1$pred_rate_per100k) & !is.na(j2$pred_rate_per100k) ~ "adm2_only",
+    TRUE ~ NA_character_
+  )
+  j2 <- dplyr::select(j2, -pred_rate_per100k_k2)
+  
+  g2_join <- sf::st_as_sf(dplyr::bind_cols(g2, j2[, c("pred_rate_per100k","match_mode")]))
+  nok <- sum(is.finite(g2_join$pred_rate_per100k))
+  message("Paraguay ADM2 matched polygons: ", nok, "/", nrow(g2_join))
+  
+  # audits (what didn’t match)
+  audit_gadm <- gadm_keys %>%
+    dplyr::left_join(pred_k12, by = c("k1","k2")) %>%
+    dplyr::left_join(pred_k2,  by = "k2") %>%
+    dplyr::filter(is.na(pred_rate_per100k) & is.na(pred_rate_per100k_k2)) %>%
+    dplyr::distinct(NAME_1, NAME_2) %>% dplyr::arrange(NAME_1, NAME_2)
+  
+  audit_pred <- pred_keys %>%
+    dplyr::anti_join(dplyr::distinct(gadm_keys, k1, k2), by = c("k1","k2")) %>%
+    dplyr::distinct(ADM1_NAME, ADM2_NAME) %>% dplyr::arrange(ADM1_NAME, ADM2_NAME)
+  
+  vals <- g2_join$pred_rate_per100k
+  pal  <- pal_from_vals(vals, n = 6)
+  bbx  <- sf::st_bbox(g2)
+  
+  m <- leaflet::leaflet(options = leaflet::leafletOptions(minZoom = 3)) %>%
+    leaflet::addProviderTiles("CartoDB.Positron") %>%
+    leaflet::addPolygons(
+      data = g2_join,
+      fillColor = ~pal(pred_rate_per100k), fillOpacity = 0.75,
+      color = "#444444", weight = 0.9, opacity = 1,
+      label = lapply(
+        sprintf("<b>%s</b>, %s<br/>Rate: %s /100k<br/><i>%s</i>",
+                g2$NAME_2, g2$NAME_1,
+                ifelse(is.finite(g2_join$pred_rate_per100k),
+                       sprintf("%.2f", g2_join$pred_rate_per100k), "NA"),
+                ifelse(is.na(g2_join$match_mode), "unmatched", g2_join$match_mode)),
+        htmltools::HTML
+      ),
+      group = "Predicted rate (ADM2)"
+    ) %>%
+    leaflet::addLegend("bottomright", pal = pal, values = vals,
+                       title = "Predicted rate /100k", opacity = 0.9) %>%
+    leaflet::addLayersControl(overlayGroups = c("Predicted rate (ADM2)"),
+                              options = leaflet::layersControlOptions(collapsed = FALSE)) %>%
+    leaflet::fitBounds(bbx["xmin"], bbx["ymin"], bbx["xmax"], bbx["ymax"])
+  
+  list(map = m, g2_join = g2_join, audit_gadm = audit_gadm, audit_pred = audit_pred)
+}
+
+# ---------- Safe OSM bbox ----------
+safe_osm_bbox <- function(q) {
+  bbm <- tryCatch(osmdata::getbb(q), error = function(e) NULL)
+  if (is.matrix(bbm) && ncol(bbm) == 2) {
+    bbx <- sf::st_bbox(c(xmin = bbm[1,1], ymin = bbm[2,1], xmax = bbm[1,2], ymax = bbm[2,2]), crs = sf::st_crs(4326))
+    if (all(is.finite(as.numeric(bbx))) && bbx["xmax"] > bbx["xmin"] && bbx["ymax"] > bbx["ymin"]) return(bbx)
+  }
+  NULL
+}
+
+# ---------- City AOI finder (robust; sets CRS; picks largest polygon) ----------
+get_city_aoi <- function(city_name, country_hint = NULL){
+  hint <- country_hint
+  # (1) GADM by country name or ISO3
+  for (lvl in c(2,1)) {
+    g <- tryCatch(geodata::gadm(country = hint %||% "", level = lvl, path = tempdir()) %>% sf::st_as_sf(),
+                  error = function(e) NULL)
+    if (!is.null(g)) {
+      k1 <- tolower(trimws(as.character(g$NAME_1)))
+      k2 <- if ("NAME_2" %in% names(g)) tolower(trimws(as.character(g$NAME_2))) else NULL
+      want <- tolower(trimws(city_name))
+      hit  <- if (!is.null(k2)) g[k2 == want | k1 == want, ] else g[k1 == want, ]
+      if (nrow(hit)) {
+        hit <- sf::st_make_valid(hit)
+        sf::st_crs(hit) <- sf::st_crs(4326)
+        return(hit)
+      }
+    }
+  }
+  # (2) OSM admin polygon (sf_polygon) → pick largest
+  qname <- if (is.null(country_hint)) city_name else paste(city_name, country_hint)
+  aoi_poly <- tryCatch(osmdata::getbb(qname, format_out = "sf_polygon"), error = function(e) NULL)
+  if (!is.null(aoi_poly) && inherits(aoi_poly, "sf") && nrow(aoi_poly)) {
+    sf::st_crs(aoi_poly) <- sf::st_crs(4326)
+    aoi_poly <- sf::st_make_valid(aoi_poly)
+    aoi_poly <- aoi_poly[which.max(as.numeric(sf::st_area(sf::st_transform(aoi_poly, 3857)))), , drop = FALSE]
+    return(aoi_poly)
+  }
+  # (3) Fallback: bbox polygon
+  bbx <- safe_osm_bbox(qname)
+  if (!is.null(bbx)) return(sf::st_as_sf(sf::st_as_sfc(bbx)))
+  stop("Could not resolve AOI for ", city_name, " (", country_hint %||% "no-country", ").")
+}
+
+# ---------- City static (cropped to AOI; blended tiles) ----------
+city_map_static <- function(city_name, city_pred, country_hint = NULL,
+                            alpha_grid = 0.55, file_out = NULL){
+  cp <- city_pred %>% dplyr::filter(a0 == city_name, year == TARGET_YEAR)
+  stopifnot(nrow(cp) > 0)
+  
+  aoi <- get_city_aoi(city_name, country_hint)
+  
+  # bbox (slightly expanded) — force numeric before arithmetic to avoid NA
+  bbm  <- suppressWarnings(sf::st_bbox(aoi))
+  xmin <- as.numeric(bbm["xmin"]); xmax <- as.numeric(bbm["xmax"])
+  ymin <- as.numeric(bbm["ymin"]); ymax <- as.numeric(bbm["ymax"])
+  dx <- 0.05 * (xmax - xmin); dy <- 0.05 * (ymax - ymin)
+  bbx_vec <- c(xmin = xmin - dx, xmax = xmax + dx, ymin = ymin - dy, ymax = ymax + dy)
+  bbx <- sf::st_bbox(bbx_vec, crs = sf::st_crs(4326))
+  
+  grid_sf <- build_grid_from_bbox(city_name, bbx, cp)
+  cp2     <- normalize_city_ids(cp, city_name)
+  
+  city_join <- grid_sf %>%
+    dplyr::left_join(cp2 %>% dplyr::select(adm1_code_norm, pred_rate_per100k),
+                     by = c("adm1_code" = "adm1_code_norm")) %>%
+    sf::st_make_valid()
+  
+  # crop to AOI
+  city_clip <- tryCatch(
+    suppressWarnings(sf::st_intersection(sf::st_make_valid(city_join), sf::st_make_valid(aoi))),
+    error = function(e) city_join
+  )
+  
+  # faint lattice to hint boxes
+  grid_lines <- tryCatch(
+    sf::st_as_sf(sf::st_union(sf::st_boundary(city_clip))),
+    error = function(e) NULL
+  )
+  
+  # OSM overlays
+  osm_water <- get_osm_layers(bbx, "water")
+  osm_roads <- get_osm_layers(bbx, "roads")
+  
+  p <- ggplot() +
+    { if (!is.null(osm_water$sf2) && nrow(osm_water$sf2))
+      geom_sf(data = osm_water$sf2, fill = "#A6CEE3", color = NA, alpha = 0.55) } +
+    { if (!is.null(osm_water$sf1) && nrow(osm_water$sf1))
+      geom_sf(data = osm_water$sf1, color = "#2C7FB8", linewidth = 0.35, alpha = 0.7) } +
+    { if (!is.null(osm_roads$sf1) && nrow(osm_roads$sf1))
+      geom_sf(data = osm_roads$sf1, color = "#f6a21f", linewidth = 0.45, alpha = 0.85) } +
+    # blended tiles (no borders)
+    geom_sf(data = city_clip, aes(fill = pred_rate_per100k), color = NA, alpha = alpha_grid) +
+    # faint lattice
+    { if (!is.null(grid_lines) && nrow(grid_lines))
+      geom_sf(data = grid_lines, color = "white", linewidth = 0.12, alpha = 0.25) } +
+    scale_fill_viridis_c(option = "D", na.value = "grey90", name = "Predicted rate\n(per 100k)") +
+    coord_sf(xlim = c(bbx["xmin"], bbx["xmax"]), ylim = c(bbx["ymin"], bbx["ymax"]), expand = FALSE) +
+    labs(title = paste0(city_name, " — predicted drowning risk"),
+         subtitle = "Grid cropped to admin boundary",
+         caption = "Roads: motorway/trunk/primary; Water: rivers/streams/canals + lakes") +
+    theme_minimal(base_size = 11) +
+    theme(legend.position = "right", panel.grid = element_blank())
+  
+  if (!is.null(file_out)) {
+    ggsave(file_out, p, width = 7, height = 6, dpi = 300)
+    message("Saved: ", file_out)
+  }
+  p
+}
+
+# ============================
+# RUN
+# ============================
+stopifnot(exists("adm2_pred"), exists("city_pred"), exists("TARGET_YEAR"))
+
+# 1) Paraguay ADM2 (interactive) + audits
+pry_adm2 <- make_adm2_map_paraguay(adm2_pred, year = TARGET_YEAR)
+pry_adm2$map
+# quick audits
+# pry_adm2$audit_gadm %>% tibble::as_tibble() %>% slice_head(n = 50)
+# pry_adm2$audit_pred %>% tibble::as_tibble() %>% slice_head(n = 50)
+
+# 2) City static maps (cropped + blended)
+p_asu   <- city_map_static("Asuncion",  city_pred, country_hint = "Paraguay",
+                           alpha_grid = 0.55, file_out = "asuncion_grid.png")
+p_malab <- city_map_static("Malabo",    city_pred, country_hint = "Equatorial Guinea",
+                           alpha_grid = 0.55, file_out = "malabo_grid.png")
+
+
+# --- helper (unchanged) ---
+safe_osm_bbox <- function(q) {
+  bbm <- tryCatch(osmdata::getbb(q), error = function(e) NULL)
+  if (is.matrix(bbm) && ncol(bbm) == 2) {
+    bbx <- sf::st_bbox(c(xmin = bbm[1,1], ymin = bbm[2,1], xmax = bbm[1,2], ymax = bbm[2,2]), crs = sf::st_crs(4326))
+    if (all(is.finite(as.numeric(bbx))) && bbx["xmax"] > bbx["xmin"] && bbx["ymax"] > bbx["ymin"]) return(bbx)
+  }
+  NULL
+}
+
+# --- replace your city_map_static() with this version ---
+city_map_static <- function(city_name, city_pred, country_hint = NULL,
+                            alpha_grid = 0.40, file_out = NULL){
+  
+  cp <- city_pred %>% dplyr::filter(a0 == city_name, year == TARGET_YEAR)
+  stopifnot(nrow(cp) > 0)
+  
+  # 1) AOI polygon (for clipping only)
+  aoi <- get_city_aoi(city_name, country_hint)
+  
+  # 2) Build the GRID from the ORIGINAL OSM bbox (restores the old cell size)
+  qname <- if (is.null(country_hint)) city_name else paste(city_name, country_hint)
+  bb_osm <- safe_osm_bbox(qname)
+  if (is.null(bb_osm)) stop("Could not resolve OSM bbox for ", qname)
+  
+  # tiny expansion just for nicer edges
+  xmin <- as.numeric(bb_osm["xmin"]); xmax <- as.numeric(bb_osm["xmax"])
+  ymin <- as.numeric(bb_osm["ymin"]); ymax <- as.numeric(bb_osm["ymax"])
+  dx <- 0.01 * (xmax - xmin); dy <- 0.01 * (ymax - ymin)
+  bbx <- sf::st_bbox(c(xmin = xmin - dx, xmax = xmax + dx,
+                       ymin = ymin - dy, ymax = ymax + dy), crs = sf::st_crs(4326))
+  
+  grid_sf <- build_grid_from_bbox(city_name, bbx, cp)
+  cp2     <- normalize_city_ids(cp, city_name)
+  
+  city_join <- grid_sf %>%
+    dplyr::left_join(cp2 %>% dplyr::select(adm1_code_norm, pred_rate_per100k),
+                     by = c("adm1_code" = "adm1_code_norm")) %>%
+    sf::st_make_valid()
+  
+  # 3) Clip to AOI polygon for visualization (doesn't change cell size/placement)
+  city_clip <- tryCatch(
+    suppressWarnings(sf::st_intersection(sf::st_make_valid(city_join), sf::st_make_valid(aoi))),
+    error = function(e) city_join
+  )
+  
+  # 4) Context layers (drawn ON TOP so they’re clearly visible)
+  osm_water <- get_osm_layers(bbx, "water")
+  osm_roads <- get_osm_layers(bbx, "roads")
+  
+  p <- ggplot() +
+    # grid first, with no borders (true “blended” tiles look)
+    geom_sf(data = city_clip, aes(fill = pred_rate_per100k), color = NA, alpha = alpha_grid) +
+    # then context ON TOP
+    { if (!is.null(osm_water$sf2) && nrow(osm_water$sf2))
+      geom_sf(data = osm_water$sf2, fill = "#A6CEE3", color = NA, alpha = 0.55) } +
+    { if (!is.null(osm_water$sf1) && nrow(osm_water$sf1))
+      geom_sf(data = osm_water$sf1, color = "#2C7FB8", linewidth = 0.35, alpha = 0.8) } +
+    { if (!is.null(osm_roads$sf1) && nrow(osm_roads$sf1))
+      geom_sf(data = osm_roads$sf1, color = "#f6a21f", linewidth = 0.55, alpha = 0.95) } +
+    scale_fill_viridis_c(option = "D", na.value = "grey92", name = "Predicted rate\n(per 100k)") +
+    coord_sf(xlim = c(bbx["xmin"], bbx["xmax"]), ylim = c(bbx["ymin"], bbx["ymax"]), expand = FALSE) +
+    labs(title = paste0(city_name, " — predicted drowning risk"),
+         subtitle = "Grid built from OSM bbox, clipped to admin boundary; no grid lines",
+         caption = "Roads: motorway/trunk/primary; Water: rivers/streams/canals + lakes") +
+    theme_minimal(base_size = 11) +
+    theme(legend.position = "right", panel.grid = element_blank())
+  
+  if (!is.null(file_out)) {
+    ggsave(file_out, p, width = 7, height = 6, dpi = 300)
+    message("Saved: ", file_out)
+  }
+  p
+}
+
+
+
 
 
 
@@ -591,7 +3617,18 @@ ensure_py_exporter()
 
 
 ##############################################################################
-## Mapping - basic water x population density
+## OTHER MAPPING AND ANALYSIS
+# 1. Basic population density/water mapping
+# 2. Vessel mapping
+# 3. Neighborhood exposure
+# 4. Identifying vulnerability (mapping schools and walking time)
+# 5. Planning intervention (i.e. Identifying all residences within 500m of water)
+# 6. Planning intervention (identifying at risk areas)
+# 7. Flood mapping....
+###############################################################################
+
+##############################################################################
+## 1. Mapping - basic water x population density
 ##############################################################################
 
 # --- deps ---
@@ -859,6 +3896,9 @@ make_water_pop_html <- function(adm0, adm1,
 make_water_pop_html("Bangladesh", "Dhaka", "dhaka_water_pop_admin_labels.html")
 
 
+
+
+
 ################################################################
 ## Vessels
 ################################################################
@@ -897,7 +3937,7 @@ add_ee_layer <- function(map, image_rgb, name, opacity = 1) {
 
 # ---------- main builder ----------
 make_vessel_hotspots_map <- function(country = c("Indonesia","Philippines","Vietnam"),
-                                     year = 2019L,
+                                     year = 2016L,
                                      near_km = 5,
                                      top_n = 50L,
                                      html_out = sprintf("vessel_hotspots_%s_%d.html", country[1], year)) {
@@ -1347,6 +4387,9 @@ m <- m |> addLayersControl(
 m
 
 
+
+
+
 ##########################################################################
 ## Mapping exposure
 ##########################################################################
@@ -1375,3499 +4418,4 @@ m
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-#########################
-# 3) EE features (builders) — per-variable, per-region, per-year
-#########################
-
-suppressPackageStartupMessages({
-  library(dplyr); library(tidyr); library(purrr)
-  library(stringr); library(readr)
-})
-
-stopifnot(exists("gbd_sub"), exists("regions_fc"))
-stopifnot(nrow(gbd_sub) > 0)
-
-years <- sort(unique(gbd_sub$year))
-
-# ----------------- CONFIG -----------------
-WATER_THRESH       <- 10L
-SCALE_SUM_M        <- 1000L   # 1 km for sums (robust + faster than 100 m)
-SCALE_MEAN_M       <- 50000L  # ~50 km for means
-SCALE_500_M        <- 500L    # for near-water buffers & GHSL/flood sums
-TILE_SCALE         <- 4L
-MAX_PIX            <- 1e13
-
-# User-settable assets (leave NULL for none)
-RWI_IMAGE_ASSET    <- NULL     # e.g., "projects/<proj>/assets/rwi_2p4km_global" (TIME-INVARIANT)
-FLOOD_FC_ASSET     <- NULL     # e.g., "projects/<proj>/assets/global_flood_polys"
-
-# Toggles
-INCLUDE_VESSELS    <- TRUE
-INCLUDE_SAR        <- FALSE
-GFW_COLLECTION_ID  <- "GFW/GFF/V1/vessel_hours"
-
-# ----------------- projections -----------------
-# Use meter-based projections everywhere we care about "scale" in meters.
-PROJ_M500 <- ee$Projection("EPSG:3857")$atScale(500L)
-
-# ----------------- regions: simplify and per-region getter -----------------
-regions_fc_simpl <- regions_fc$map(function(f) {
-  f <- ee$Feature(f)
-  f$setGeometry(f$geometry()$simplify(50000))  # ~50 km tolerance
-})
-
-get_region_feat <- function(adm1_code) {
-  regions_fc_simpl$filter(ee$Filter$eq("adm1_code", ee$String(adm1_code)))$first()
-}
-
-# ----------------- datasets -----------------
-gsw     <- ee$Image("JRC/GSW1_4/GlobalSurfaceWater")
-occ     <- gsw$select("occurrence")
-sea     <- gsw$select("seasonality")
-chirps  <- ee$ImageCollection("UCSB-CHG/CHIRPS/DAILY")
-era5    <- ee$ImageCollection("ECMWF/ERA5_LAND/HOURLY")
-viirs   <- ee$ImageCollection("NOAA/VIIRS/DNB/MONTHLY_V1/VCMSLCFG")
-dmsp    <- ee$ImageCollection("NOAA/DMSP-OLS/NIGHTTIME_LIGHTS")
-wpop    <- ee$ImageCollection("WorldPop/GP/100m/pop")
-
-# GHSL (P2023A)
-.snap_to_ghsl5 <- function(y) max(min(round(as.integer(y)/5)*5, 2030L), 1975L)
-ghsl_built_m2_img_for_year <- function(y) {
-  y5 <- .snap_to_ghsl5(y)
-  ee$Image(sprintf("JRC/GHSL/P2023A/GHS_BUILT_S/%d", y5))$select("built_surface") # m^2 of built
-}
-
-# RWI (time-invariant; NA if not provided)
-.na_img <- ee$Image$constant(0)$updateMask(ee$Image$constant(0))
-wealth_img <- if (is.null(RWI_IMAGE_ASSET) || !nzchar(RWI_IMAGE_ASSET)) {
-  .na_img$rename("wealth")  # will produce nulls on reduce
-} else {
-  ee$Image(RWI_IMAGE_ASSET)$rename("wealth")$toFloat()
-}
-
-# ----------------- helpers -----------------
-clip_reduce_sum <- function(img, region_geom, scale_m = SCALE_SUM_M) {
-  img$reduceRegion(
-    reducer   = ee$Reducer$sum(),
-    geometry  = region_geom,
-    scale     = scale_m,
-    maxPixels = MAX_PIX,
-    tileScale = TILE_SCALE,
-    bestEffort= TRUE
-  )
-}
-
-clip_reduce_mean <- function(img, region_geom, scale_m = SCALE_MEAN_M) {
-  img$reduceRegion(
-    reducer   = ee$Reducer$mean(),
-    geometry  = region_geom,
-    scale     = scale_m,
-    maxPixels = MAX_PIX,
-    tileScale = TILE_SCALE,
-    bestEffort= TRUE
-  )
-}
-
-region_area_km2 <- function(region_geom) {
-  ee$Number(region_geom$area(1))$divide(1e6)
-}
-
-# Water masks at 500 m for near-water + shoreline
-any_mask_500 <- occ$reproject(PROJ_M500)$gt(WATER_THRESH)
-perm_mask_500 <- sea$reproject(PROJ_M500)$eq(12)
-
-# Near-water buffer (500 m “distance” in 500 m grid units)
-dist_any_500 <- any_mask_500$distance(ee$Kernel$euclidean(1))  # meters in 3857
-near500 <- dist_any_500$lte(800)  # ~≤800 m
-
-# Shoreline length proxy (edge of any water @ 500 m, length per pixel ~ 500 m)
-shoreline_len_m_img <- ee$Algorithms$CannyEdgeDetector(
-  any_mask_500$selfMask()$toUint8(), threshold = 0.7, sigma = 1
-)$focal_max(1)$reproject(PROJ_M500)$multiply(500)  # meters per lit pixel
-
-# Year-dependent images (only when needed)
-era_bands_for_year <- function(y) {
-  era_y <- era5$
-    filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$
-    filter(ee$Filter$calendarRange(12L, 12L, "hour"))$
-    select(c("temperature_2m","u_component_of_wind_10m","v_component_of_wind_10m"))$
-    map(function(img){
-      t <- img$select("temperature_2m")$subtract(273.15)$rename("t2m")
-      s <- img$select("u_component_of_wind_10m")$hypot(img$select("v_component_of_wind_10m"))$rename("wind10m")
-      t$addBands(s)
-    })
-  list(
-    tmean   = era_y$select("t2m")$mean(),
-    hot30   = era_y$select("t2m")$map(function(i) i$gte(30))$sum(),
-    windp95 = era_y$select("wind10m")$reduce(ee$Reducer$percentile(list(95)))
-  )
-}
-
-precip_img_for_year <- function(y) {
-  chirps$filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$sum()$rename("precip_mm")
-}
-
-lights_img_for_year <- function(y) {
-  viirs_y <- viirs$filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$select("avg_rad")
-  y_dmsp  <- min(max(as.integer(y), 2000L), 2013L)
-  dmsp_y  <- dmsp$filter(ee$Filter$eq("year", y_dmsp))$select("stable_lights")
-  ee$Image(ee$Algorithms$If(
-    viirs_y$size()$gt(0),
-    viirs_y$mean()$rename("night_lights"),
-    ee$Algorithms$If(
-      dmsp_y$size()$gt(0),
-      dmsp_y$mosaic()$toFloat()$rename("night_lights"),
-      .na_img$rename("night_lights")
-    )
-  ))
-}
-
-# WorldPop at native (year bounded to 2000..2020)
-wpop_native_for_year <- function(y) {
-  y2 <- max(min(as.integer(y), 2020L), 2000L)
-  wpop$filterDate(sprintf("%d-01-01", y2), sprintf("%d-12-31", y2))$mosaic()$rename("pop_native")
-}
-
-# Vessels per km2 (yearly)
-vessels_img_for_year <- function(y) {
-  if (!INCLUDE_VESSELS) return(.na_img$rename("vessels_km2"))
-  gfw <- ee$ImageCollection(GFW_COLLECTION_ID)$
-    filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))
-  vh_time <- gfw$sum()
-  vh_one  <- ee$Image(ee$Algorithms$If(
-    vh_time$bandNames()$size()$gt(1),
-    vh_time$reduce(ee$Reducer$sum()),
-    vh_time
-  ))
-  px_km2  <- ee$Image$pixelArea()$divide(1e6)
-  vh_one$divide(px_km2)$rename("vessels_km2")
-}
-
-# SAR (optional)
-sar_img_for_year <- function(y) {
-  if (!INCLUDE_SAR) return(.na_img$rename("sar_idx"))
-  s1 <- ee$ImageCollection("COPERNICUS/S1_GRD")$
-    filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$
-    filter(ee$Filter$listContains("transmitterReceiverPolarisation","VV"))$
-    filter(ee$Filter$eq("instrumentMode","IW"))
-  # toy proxy
-  s1$select("VV")$mean()$rename("sar_idx")
-}
-
-# Flood mask (500 m)
-flood_mask_500 <- {
-  if (is.null(FLOOD_FC_ASSET) || !nzchar(FLOOD_FC_ASSET)) {
-    fab <- ee$ImageCollection("projects/sat-io/open-datasets/FABDEM")$select("b1")$mosaic()
-    low5 <- fab$lt(5)
-    low5$And(near500)$selfMask()
-  } else {
-    ee$Image$paint(ee$FeatureCollection(FLOOD_FC_ASSET), 1)$selfMask()$reproject(PROJ_M500)
-  }
-}
-
-# ----------------- ONE small row per (year, region, var) -----------------
-# Returns FeatureCollection with columns: a0,a1,ac,yr,<var>
-ee_fc_for_var_year_region <- function(var_key, y, adm1_code) {
-  y  <- as.integer(y)
-  reg <- get_region_feat(adm1_code)
-  geom <- ee$Feature(reg)$geometry()
-  
-  # IDs
-  a0  <- ee$Feature(reg)$get("adm0_name")
-  a1  <- ee$Feature(reg)$get("adm1_name")
-  ac  <- ee$Feature(reg)$get("adm1_code")
-  
-  # Common images ON DEMAND
-  if (var_key %in% c("pop_total","pop_n500","crowd","crowd_n500","water_any_km2","water_any_share",
-                     "water_perm_km2","water_perm_share","shoreline_km","shoreline_dens","flood_pop")) {
-    pop_native <- wpop_native_for_year(y)
-    built_m2   <- ghsl_built_m2_img_for_year(y)
-  }
-  
-  feat_from_value <- function(val_name, ee_number) {
-    ee$Feature(NULL, ee$Dictionary(list(
-      a0 = a0, a1 = a1, ac = ac, yr = y,
-      !!val_name := ee_number
-    )))
-  }
-  
-  out <- switch(
-    var_key,
-    
-    # --- POPULATION TOTAL ---
-    pop_total = {
-      pop_sum <- clip_reduce_sum(pop_native, geom, SCALE_SUM_M)$get("pop_native")
-      ee$FeatureCollection(list(feat_from_value("pop_total", pop_sum)))
-    },
-    
-    # --- NEAR-WATER POP (≤ ~800 m) ---
-    pop_n500 = {
-      pop_n <- pop_native$updateMask(near500)
-      pop_sum <- clip_reduce_sum(pop_n, geom, SCALE_500_M)$get("pop_native")
-      ee$FeatureCollection(list(feat_from_value("pop_n500", pop_sum)))
-    },
-    
-    # --- BUILT AREAS (km²) & CROWDING ---
-    crowd = {
-      built_km2 <- clip_reduce_sum(built_m2$rename("b"), geom, SCALE_500_M)$get("b")$divide(1e6)
-      pop_sum   <- clip_reduce_sum(pop_native,            geom, SCALE_SUM_M)$get("pop_native")
-      nan <- ee$Number(0)$divide(ee$Number(0))
-      crowd <- ee$Algorithms$If(ee$Number(built_km2)$gt(0), ee$Number(pop_sum)$divide(ee$Number(built_km2)), nan)
-      ee$FeatureCollection(list(feat_from_value("crowd", crowd)))
-    },
-    
-    crowd_n500 = {
-      built_n <- built_m2$updateMask(near500)$rename("b")
-      pop_n   <- pop_native$updateMask(near500)
-      b_km2   <- clip_reduce_sum(built_n, geom, SCALE_500_M)$get("b")$divide(1e6)
-      p_sum   <- clip_reduce_sum(pop_n,   geom, SCALE_500_M)$get("pop_native")
-      nan     <- ee$Number(0)$divide(ee$Number(0))
-      c500    <- ee$Algorithms$If(ee$Number(b_km2)$gt(0), ee$Number(p_sum)$divide(ee$Number(b_km2)), nan)
-      ee$FeatureCollection(list(feat_from_value("crowd_n500", c500)))
-    },
-    
-    # --- WATER AREA & SHARES (km²) ---
-    water_any_km2 = {
-      area_km2 <- clip_reduce_sum(ee$Image$pixelArea()$updateMask(any_mask_500), geom, SCALE_500_M)$get("area") # will be NULL
-      # robust: compute with a named band
-      aimg <- ee$Image$pixelArea()$updateMask(any_mask_500)$rename("a")
-      km2  <- clip_reduce_sum(aimg, geom, SCALE_500_M)$get("a")$divide(1e6)
-      ee$FeatureCollection(list(feat_from_value("water_any_km2", km2)))
-    },
-    
-    water_any_share = {
-      aimg <- ee$Image$pixelArea()$updateMask(any_mask_500)$rename("a")
-      w_km2 <- clip_reduce_sum(aimg, geom, SCALE_500_M)$get("a")$divide(1e6)
-      reg_km2 <- region_area_km2(geom)
-      share <- ee$Algorithms$If(ee$Number(reg_km2)$gt(0), ee$Number(w_km2)$divide(reg_km2), 0)
-      ee$FeatureCollection(list(feat_from_value("water_any_share", share)))
-    },
-    
-    water_perm_km2 = {
-      aimg <- ee$Image$pixelArea()$updateMask(perm_mask_500)$rename("a")
-      km2  <- clip_reduce_sum(aimg, geom, SCALE_500_M)$get("a")$divide(1e6)
-      ee$FeatureCollection(list(feat_from_value("water_perm_km2", km2)))
-    },
-    
-    water_perm_share = {
-      aimg <- ee$Image$pixelArea()$updateMask(perm_mask_500)$rename("a")
-      w_km2 <- clip_reduce_sum(aimg, geom, SCALE_500_M)$get("a")$divide(1e6)
-      reg_km2 <- region_area_km2(geom)
-      share <- ee$Algorithms$If(ee$Number(reg_km2)$gt(0), ee$Number(w_km2)$divide(reg_km2), 0)
-      ee$FeatureCollection(list(feat_from_value("water_perm_share", share)))
-    },
-    
-    # --- SHORELINE length & density ---
-    shoreline_km = {
-      len_km <- clip_reduce_sum(shoreline_len_m_img$rename("L"), geom, SCALE_500_M)$get("L")$divide(1000)
-      ee$FeatureCollection(list(feat_from_value("shoreline_km", len_km)))
-    },
-    
-    shoreline_dens = {
-      len_km  <- clip_reduce_sum(shoreline_len_m_img$rename("L"), geom, SCALE_500_M)$get("L")$divide(1000)
-      reg_km2 <- region_area_km2(geom)
-      dens <- ee$Algorithms$If(ee$Number(reg_km2)$gt(0), ee$Number(len_km)$divide(reg_km2), 0)
-      ee$FeatureCollection(list(feat_from_value("shoreline_dens", dens)))
-    },
-    
-    # --- FLOOD POP (≤5 m + near water proxy) ---
-    flood_pop = {
-      pop_f <- pop_native$updateMask(flood_mask_500)
-      val   <- clip_reduce_sum(pop_f, geom, SCALE_500_M)$get("pop_native")
-      ee$FeatureCollection(list(feat_from_value("flood_pop", val)))
-    },
-    
-    # --- CLIMATE / LIGHTS (means) ---
-    tmean = {
-      e <- era_bands_for_year(y)$tmean$rename("t")
-      val <- clip_reduce_mean(e, geom, SCALE_MEAN_M)$get("t")
-      ee$FeatureCollection(list(feat_from_value("tmean", val)))
-    },
-    hot30 = {
-      e <- era_bands_for_year(y)$hot30$rename("h")
-      val <- clip_reduce_mean(e, geom, SCALE_MEAN_M)$get("h")
-      ee$FeatureCollection(list(feat_from_value("hot30", val)))
-    },
-    wind_p95 = {
-      e <- era_bands_for_year(y)$windp95$rename("w")
-      val <- clip_reduce_mean(e, geom, SCALE_MEAN_M)$get("w")
-      ee$FeatureCollection(list(feat_from_value("wind_p95", val)))
-    },
-    precip = {
-      p <- precip_img_for_year(y)$rename("p")
-      val <- clip_reduce_mean(p, geom, SCALE_MEAN_M)$get("p")
-      ee$FeatureCollection(list(feat_from_value("prcp", val)))
-    },
-    lights = {
-      n <- lights_img_for_year(y)$rename("nl")
-      val <- clip_reduce_mean(n, geom, SCALE_MEAN_M)$get("nl")
-      ee$FeatureCollection(list(feat_from_value("nl", val)))
-    },
-    
-    # --- RWI (time-invariant) ---
-    wealth = {
-      # time-invariant; we still write a row per year
-      val <- clip_reduce_mean(wealth_img$rename("rwi"), geom, SCALE_MEAN_M)$get("rwi")
-      ee$FeatureCollection(list(feat_from_value("rwi", val)))
-    },
-    wealth_n500 = {
-      val <- clip_reduce_mean(wealth_img$updateMask(near500)$rename("rwi"), geom, SCALE_MEAN_M)$get("rwi")
-      ee$FeatureCollection(list(feat_from_value("rwi_n500", val)))
-    },
-    
-    # --- VESSELS / SAR (means) ---
-    vessels = {
-      v <- vessels_img_for_year(y)$rename("v")
-      val <- clip_reduce_mean(v, geom, SCALE_MEAN_M)$get("v")
-      ee$FeatureCollection(list(feat_from_value("vess_km2", val)))
-    },
-    sar_ship = {
-      s <- sar_img_for_year(y)$rename("s")
-      val <- clip_reduce_mean(s, geom, SCALE_MEAN_M)$get("s")
-      ee$FeatureCollection(list(feat_from_value("sar_ship", val)))
-    },
-    
-    # default (should not happen)
-    { stop("Unknown var_key: ", var_key) }
-  )
-  
-  # Strip geometry for tiny CSVs
-  out$map(function(f) ee$Feature(NULL, ee$Feature(f)$toDictionary()))
-}
-
-# Vars to run (NO 100 m, NO U5)
-VAR_KEYS <- c(
-  "pop_total","pop_n500",
-  "crowd","crowd_n500",
-  "water_any_km2","water_any_share","water_perm_km2","water_perm_share",
-  "shoreline_km","shoreline_dens",
-  "flood_pop",
-  "tmean","hot30","wind_p95","precip","lights",
-  "wealth","wealth_n500",
-  "vessels","sar_ship"
-)
-
-
-#########################
-# 4) EE → Drive — ONE var × ONE region × ONE year (single folder, unique names)
-#########################
-
-suppressPackageStartupMessages({
-  library(googledrive); library(dplyr); library(stringr); library(reticulate)
-})
-
-# --- Drive auth + ensure single folder (no duplicates) ---
-drive_user_email  <- "ryan_essex@hotmail.com"
-options(gargle_oauth_email = drive_user_email, gargle_oauth_cache = TRUE)
-googledrive::drive_auth(email = drive_user_email)
-
-drive_folder_name <- "ee_drowning_exports"
-
-ensure_single_drive_folder <- function(name = drive_folder_name) {
-  drs <- suppressMessages(googledrive::drive_get(name))
-  if (nrow(drs) == 0) {
-    drs <- googledrive::drive_mkdir(name)
-    Sys.sleep(1)
-  }
-  drs <- suppressMessages(googledrive::drive_get(name))
-  if (nrow(drs) > 1) {
-    stop(sprintf("Multiple Drive folders named '%s' exist (%d). Please dedupe.", name, nrow(drs)))
-  }
-  drs
-}
-drive_folder_dribble <- ensure_single_drive_folder(drive_folder_name)
-
-# --- Python shim: unique suffix + light retry (request_id collisions) ---
-reticulate::py_run_string(
-  "import ee, time, random
-def _export_table_to_drive(fc, description, folder, prefix, selectors, max_retries=3):
-    base_desc = description
-    base_pfx  = prefix
-    attempt = 0
-    while True:
-        suf = hex(random.getrandbits(16))[2:]
-        desc = f'{base_desc}_{suf}'
-        pfx  = f'{base_pfx}_{suf}'
-        try:
-            task = ee.batch.Export.table.toDrive(
-                collection=fc, description=desc, folder=folder,
-                fileNamePrefix=pfx, fileFormat='CSV', selectors=selectors
-            )
-            task.start()
-            return task
-        except Exception as e:
-            msg = str(e)
-            attempt += 1
-            if ('request_id' in msg) or ('Operation was already started' in msg):
-                if attempt <= max_retries:
-                    time.sleep((2 ** attempt) + random.random())
-                    continue
-            raise
-")
-.py_export_table_to_drive <- reticulate::py_eval("_export_table_to_drive")
-
-# --- Poller (optional) ---
-reticulate::py_run_string("import ee")
-reticulate::py_run_string(
-  "def _ee_task_state(t):
-    try:
-        st = ee.data.getTaskStatus(t.id)[0]
-        return {'state': str(st.get('state','UNKNOWN')),
-                'description': str(st.get('description','')),
-                'id': str(st.get('id',''))}
-    except Exception:
-        return {'state':'UNKNOWN','description':'','id':''}
-")
-.ee_state_fn <- reticulate::py_eval("_ee_task_state")
-ee_wait_task <- function(task, poll_sec = 10) {
-  repeat {
-    st <- try(.ee_state_fn(task), silent = TRUE)
-    if (inherits(st, "try-error") || is.null(st)) { Sys.sleep(poll_sec); next }
-    cat(format(Sys.time()), " ", st$description, " → ", st$state, "\n", sep = "")
-    if (st$state %in% c("COMPLETED","FAILED","CANCELLED")) return(invisible(st))
-    Sys.sleep(poll_sec)
-  }
-}
-
-# --- Export helpers ---
-ee_export_one <- function(y, adm1_code, var_key,
-                          folder = drive_folder_name,
-                          prefix_base = "drown") {
-  fc <- ee_fc_for_var_year_region(var_key, y, adm1_code)
-  # pick the 1 metric column name
-  cols <- reticulate::py_to_r(ee$Feature(fc$first())$propertyNames()$getInfo())
-  metric_col <- setdiff(cols, c("a0","a1","ac","yr"))
-  selectors  <- c("a0","a1","ac","yr", metric_col)
-  pfx  <- sprintf("%s_%s_%s_%d", prefix_base, var_key, adm1_code, as.integer(y))
-  desc <- sprintf("export_%s_%s_%d", var_key, adm1_code, as.integer(y))
-  .py_export_table_to_drive(fc, desc, folder, pfx, selectors = reticulate::r_to_py(selectors))
-}
-
-# Get ADM1 codes once (strings)
-get_adm1_codes <- local({
-  codes <- as.character(reticulate::py_to_r(regions_fc$aggregate_array("adm1_code")$getInfo()))
-  function() unique(codes)
-})
-
-# --- Launchers ---
-launch_var_all_regions_years <- function(years, var_key,
-                                         poll_each = FALSE, pause_sec = 0.2) {
-  yrs   <- sort(unique(as.integer(years)))
-  codes <- get_adm1_codes()
-  tasks <- list()
-  message("Launching: var=", var_key, " for ", length(codes), " regions × ", length(yrs), " years")
-  for (yy in yrs) {
-    for (ac in codes) {
-      t <- ee_export_one(yy, ac, var_key)
-      tasks <- c(tasks, list(t))
-      if (poll_each) ee_wait_task(t)
-      if (pause_sec > 0) Sys.sleep(pause_sec)
-    }
-  }
-  invisible(tasks)
-}
-
-launch_all_vars_all_regions_years <- function(years,
-                                              var_keys = VAR_KEYS,
-                                              poll_each = FALSE,
-                                              pause_between_vars_sec = 1,
-                                              pause_each_task_sec = 0.2) {
-  all_tasks <- list()
-  for (vk in var_keys) {
-    message("=== Variable: ", vk, " ===")
-    ts <- launch_var_all_regions_years(
-      years, var_key = vk, poll_each = poll_each, pause_sec = pause_each_task_sec
-    )
-    all_tasks <- c(all_tasks, ts)
-    if (pause_between_vars_sec > 0) Sys.sleep(pause_between_vars_sec)
-  }
-  invisible(all_tasks)
-}
-
-
-############################################################
-## QC RUNNER — one ADM1 × one year × all variables
-## - raw region geometry for reduceRegion
-## - EPSG:3857 buffer AOI for clip/filterBounds
-## - WorldPop @ 100 m; GHSL built_surface = m² per native cell (100 m in multi-epoch series)
-## - Ships hardened to return zeros when empty; adds gfw_eval_failed flag
-## - Means computed at dataset-native-ish scales (no coarse coarsen)
-############################################################
-
-stopifnot(exists("ee"), exists("regions_fc"))
-suppressPackageStartupMessages({ library(dplyr); library(tibble) })
-
-# ---------------- constants / projections ----------------
-WATER_THRESH <- 10L
-PROJ_M500    <- ee$Projection("EPSG:3857")$atScale(500L)      # for near-water distance
-PROJ_M1000   <- ee$Projection("EPSG:3857")$atScale(1000L)
-PROJ_M10000  <- ee$Projection("EPSG:3857")$atScale(10000L)    # ships / ERA typical
-PROJ_M5000   <- ee$Projection("EPSG:3857")$atScale(5000L)     # shoreline area (optional)
-
-# ---------------- helpers ----------------
-.ee_num <- function(x) {
-  val <- tryCatch(reticulate::py_to_r(ee$Number(x)$getInfo()), error = function(e) NA_real_)
-  if (is.null(val) || length(val) == 0) return(NA_real_)
-  suppressWarnings(as.numeric(val))
-}
-region_geom <- function(adm1_code) {
-  ee$Feature(regions_fc$filter(ee$Filter$eq("adm1_code", adm1_code))$first())$geometry()
-}
-region_aoi <- function(adm1_code, buffer_m = 50000L) {
-  g_raw <- region_geom(adm1_code)
-  g_raw$transform("EPSG:3857", 1)$buffer(as.integer(buffer_m))$transform("EPSG:4326", 1)
-}
-pick_one_adm1 <- function() {
-  v <- as.character(reticulate::py_to_r(regions_fc$aggregate_array("adm1_code")$getInfo()))
-  if (!length(v)) stop("No ADM1 codes in regions_fc"); v[1]
-}
-
-# ---------------- datasets ----------------
-gsw    <- ee$Image("JRC/GSW1_4/GlobalSurfaceWater")
-occ    <- gsw$select("occurrence")   # 0..100, native (~30 m)
-sea    <- gsw$select("seasonality")  # 0..12
-wpop   <- ee$ImageCollection("WorldPop/GP/100m/pop") # native ~100 m
-era5   <- ee$ImageCollection("ECMWF/ERA5_LAND/HOURLY")  # native ~9 km
-chirps <- ee$ImageCollection("UCSB-CHG/CHIRPS/DAILY")   # native ~5 km
-viirs  <- ee$ImageCollection("NOAA/VIIRS/DNB/MONTHLY_V1/VCMSLCFG") # ~500 m
-dmsp   <- ee$ImageCollection("NOAA/DMSP-OLS/NIGHTTIME_LIGHTS")
-
-GFW_COLLECTION_ID <- "GFW/GFF/V1/vessel_hours"
-INCLUDE_VESSELS   <- TRUE
-INCLUDE_SAR       <- FALSE
-
-# ---------------- year-specific builders ----------------
-.snap_to_ghsl5 <- function(y) max(min(round(as.integer(y)/5)*5, 2030L), 1975L)
-
-# WorldPop @ native 100 m (no reproject), clip only
-pop_native_for_year <- function(y, aoi) {
-  y <- as.integer(y); y_pop <- min(max(y, 2000L), 2020L)
-  wpop$filterDate(sprintf("%d-01-01", y_pop), sprintf("%d-12-31", y_pop))$
-    mosaic()$toFloat()$clip(aoi)$rename("pop_nat")
-}
-
-# GHSL built_surface (m² per native 100 m cell for the multi-epoch series)
-ghsl_m2_for_year <- function(y, aoi) {
-  y5 <- .snap_to_ghsl5(y)
-  ee$Image(sprintf("JRC/GHSL/P2023A/GHS_BUILT_S/%d", y5))$
-    select("built_surface")$toFloat()$clip(aoi)  # m² per native px
-}
-
-# ERA5 LAND: build bands, keep native-ish (no coarse coarsen)
-era_bands_for_year <- function(y) {
-  era_y <- era5$
-    filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$
-    filter(ee$Filter$calendarRange(12L, 12L, "hour"))$
-    select(c("temperature_2m","u_component_of_wind_10m","v_component_of_wind_10m"))$
-    map(function(img){
-      t <- img$select("temperature_2m")$subtract(273.15)$rename("t_mean_c")
-      w <- img$select("u_component_of_wind_10m")$
-        hypot(img$select("v_component_of_wind_10m"))$rename("wind10m")
-      t$addBands(w)
-    })
-  tmean  <- era_y$select("t_mean_c")$mean()                            # °C
-  hot30  <- era_y$select("t_mean_c")$map(function(i) i$gte(30))$sum()$
-    toFloat()$rename("hot_days_ge30")
-  wind95 <- era_y$select("wind10m")$reduce(ee$Reducer$percentile(list(95)))$
-    toFloat()$rename("wind10m_p95")
-  tmean$addBands(hot30)$addBands(wind95)
-}
-
-# Precip: CHIRPS yearly total (mm), native-ish
-precip_for_year <- function(y) {
-  chirps$filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$
-    sum()$toFloat()$rename("prcp")
-}
-
-# Night lights: prefer VIIRS, else DMSP
-nl_image_for_year <- function(y) {
-  viirs_y <- viirs$filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$select("avg_rad")
-  nl_viirs <- viirs_y$mean()$toFloat()$rename("nl")
-  y_dmsp   <- min(max(as.integer(y), 2000L), 2013L)
-  dmsp_y   <- dmsp$filter(ee$Filter$eq("year", y_dmsp))$select("stable_lights")
-  nl_dmsp  <- dmsp_y$mosaic()$toFloat()$rename("nl")
-  ee$Image(ee$Algorithms$If(
-    viirs_y$size()$gt(0), nl_viirs,
-    ee$Algorithms$If(dmsp_y$size()$gt(0), nl_dmsp, ee$Image$constant(0)$rename("nl"))
-  ))
-}
-
-# Ships: hardened to return zeros when collection empty or evaluation blocked; adds gfw_eval_failed band
-# Ships: hardened to return zeros; FIXED the size==0 branch band rename bug
-vessels_img_for_year <- function(y, aoi) {
-  proj <- PROJ_M10000
-  
-  # helper to build 3 zero bands + flag
-  zero_triplet <- function() {
-    ee$Image$constant(list(0, 0, 0))$toFloat()$
-      rename(c("vess_km2","gfw_imgs","vhours_sum"))$reproject(proj)
-  }
-  flag_img <- function(v) ee$Image$constant(v)$toFloat()$rename("gfw_eval_failed")$reproject(proj)
-  
-  if (!INCLUDE_VESSELS) {
-    return(zero_triplet()$addBands(flag_img(0)))
-  }
-  
-  gfw <- ee$ImageCollection(GFW_COLLECTION_ID)$
-    filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$
-    filterBounds(aoi)
-  
-  # Robust client-side size/evaluation check
-  gfw_n <- suppressWarnings(tryCatch(
-    reticulate::py_to_r(gfw$size()$getInfo()), error = function(e) NA_integer_
-  ))
-  
-  if (is.na(gfw_n)) {
-    # Evaluation failed (e.g., permissions/TOU) → zeros with flag = 1
-    return(zero_triplet()$addBands(flag_img(1)))
-  }
-  if (gfw_n == 0) {
-    # Truly empty over AOI → zeros with flag = 0
-    return(zero_triplet()$addBands(flag_img(0)))
-  }
-  
-  # Aggregate when images exist
-  vh   <- gfw$sum()$unmask(0)$reproject(proj)     # vessel_hours (possibly multi-band)
-  vh1  <- ee$Image(ee$Algorithms$If(
-    vh$bandNames()$size()$gt(1),
-    vh$reduce(ee$Reducer$sum())$rename("vhours"),
-    vh$rename("vhours")))$reproject(proj)
-  pxk2 <- ee$Image$pixelArea()$divide(1e6)$reproject(proj)   # km²
-  vess <- vh1$divide(pxk2)$rename("vess_km2")$unmask(0)$reproject(proj)
-  imgs <- ee$Image$constant(gfw_n)$toFloat()$rename("gfw_imgs")$reproject(proj)
-  
-  vess$addBands(imgs)$addBands(vh1$rename("vhours_sum"))$
-    addBands(flag_img(0))$unmask(0)$reproject(proj)
-}
-
-sar_ship_idx_for_year <- function(y, aoi) {
-  if (!INCLUDE_SAR) return(ee$Image$constant(0)$rename("sar_ship")$reproject(PROJ_M10000))
-  # TODO: add SAR signal when available; keep reprojected to meters
-}
-
-# Wealth (RWI) — time-invariant; default to NA (masked) unless asset provided
-RWI_IMAGE_ASSET <- NULL
-wealth_img_base <- if (is.null(RWI_IMAGE_ASSET) || !nzchar(RWI_IMAGE_ASSET)) {
-  ee$Image$constant(0)$updateMask(ee$Image$constant(0))$rename("wealth")
-} else {
-  ee$Image(RWI_IMAGE_ASSET)$toFloat()$rename("wealth")
-}
-
-# ---------------- shoreline-based coastal picker ----------------
-pick_coastal_adm1 <- function(threshold_km = 10) {
-  codes <- as.character(reticulate::py_to_r(regions_fc$aggregate_array("adm1_code")$getInfo()))
-  water_mask <- occ$gt(WATER_THRESH)$selfMask()
-  shoreline_km_img <- ee$Algorithms$CannyEdgeDetector(
-    water_mask$toUint8(), 0.7, 1
-  )$focal_max(1)$gt(0)$
-    multiply(ee$Image$pixelArea()$sqrt())$
-    divide(1000)$rename("shoreline_km")
-  best_code <- codes[1]; best_val <- -Inf
-  for (ac in codes) {
-    geom <- region_geom(ac)
-    val <- .ee_num(shoreline_km_img$reduceRegion(
-      ee$Reducer$sum(), geom, scale = 30L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
-    )$get("shoreline_km"))
-    if (!is.na(val) && val > threshold_km) return(ac)
-    if (!is.na(val) && val > best_val) { best_val <- val; best_code <- ac }
-  }
-  best_code
-}
-
-# ---------------- main QC function ----------------
-# ---------------- main QC function (fixed SAR handling) ----------------
-run_qc_one_region_all_vars <- function(y = 2021L, adm1_code = pick_one_adm1()) {
-  
-  # identities
-  f0 <- ee$Feature(regions_fc$filter(ee$Filter$eq("adm1_code", adm1_code))$first())
-  a0 <- reticulate::py_to_r(f0$get("adm0_name")$getInfo())
-  a1 <- reticulate::py_to_r(f0$get("adm1_name")$getInfo())
-  
-  geom <- region_geom(adm1_code)
-  aoi  <- region_aoi(adm1_code, buffer_m = 50000L)
-  
-  # near-water mask built in meters (TRUE 500 m buffer)
-  any_m <- occ$gt(WATER_THRESH)$reproject(PROJ_M500)  # water occurrence binary in meters
-  dist_m <- any_m$distance(ee$Kernel$euclidean(1))
-  m500   <- dist_m$lte(500L)
-  
-  # population (100 m native) and built (GHSL m² native)
-  pop_nat <- pop_native_for_year(y, aoi)           # band: pop_nat
-  ghsl_m2 <- ghsl_m2_for_year(y, aoi)              # band: built_surface (m²)
-  scale_ghsl <- as.integer(round(reticulate::py_to_r(
-    ghsl_m2$projection()$nominalScale()$getInfo()
-  )))
-  
-  # near-water images
-  pop_n500_i    <- pop_nat$updateMask(m500)$rename("pop_n500")
-  built_n500_m2 <- ghsl_m2$updateMask(m500)$rename("built_m2_n500")
-  
-  # ===== sums =====
-  # area (precise): sum pixelArea (km²) at 100 m
-  area_km2 <- .ee_num(ee$Image$pixelArea()$divide(1e6)$reduceRegion(
-    ee$Reducer$sum(), geom, scale = 100L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
-  )$get("area"))
-  
-  # population totals at 100 m
-  pop_total <- .ee_num(pop_nat$unmask(0)$reduceRegion(
-    ee$Reducer$sum(), geom, scale = 100L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
-  )$get("pop_nat"))
-  pop_n500 <- .ee_num(pop_n500_i$unmask(0)$reduceRegion(
-    ee$Reducer$sum(), geom, scale = 100L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
-  )$get("pop_n500"))
-  
-  # built totals: sum m² at GHSL's native scale, then to km²
-  built_m2 <- .ee_num(ghsl_m2$unmask(0)$reduceRegion(
-    ee$Reducer$sum(), geom, scale = scale_ghsl, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
-  )$get("built_surface"))
-  built_km2 <- if (is.na(built_m2)) NA_real_ else built_m2 / 1e6
-  
-  built_n500_m2_sum <- .ee_num(built_n500_m2$unmask(0)$reduceRegion(
-    ee$Reducer$sum(), geom, scale = scale_ghsl, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
-  )$get("built_m2_n500"))
-  built_n500 <- if (is.na(built_n500_m2_sum)) NA_real_ else built_n500_m2_sum / 1e6
-  
-  # water area (native ~30 m) & shoreline length (native)
-  water_any_km2_img  <- occ$gt(WATER_THRESH)$selfMask()$
-    multiply(ee$Image$pixelArea()$divide(1e6))$rename("water_any_km2")
-  water_perm_km2_img <- sea$eq(12)$selfMask()$
-    multiply(ee$Image$pixelArea()$divide(1e6))$rename("water_perm_km2")
-  shoreline_km_img <- ee$Algorithms$CannyEdgeDetector(
-    occ$gt(WATER_THRESH)$selfMask()$toUint8(), 0.7, 1
-  )$focal_max(1)$gt(0)$
-    multiply(ee$Image$pixelArea()$sqrt())$
-    divide(1000)$rename("shoreline_km")
-  
-  wat_any <- .ee_num(water_any_km2_img$reduceRegion(
-    ee$Reducer$sum(), geom, scale = 30L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
-  )$get("water_any_km2"))
-  wat_perm <- .ee_num(water_perm_km2_img$reduceRegion(
-    ee$Reducer$sum(), geom, scale = 30L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
-  )$get("water_perm_km2"))
-  shore_km <- .ee_num(shoreline_km_img$reduceRegion(
-    ee$Reducer$sum(), geom, scale = 30L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
-  )$get("shoreline_km"))
-  
-  # flood-exposed pop: FABDEM <5 m & within 500 m of water (pop @ 100 m)
-  fab <- ee$ImageCollection("projects/sat-io/open-datasets/FABDEM")$select("b1")$mosaic()$clip(aoi)
-  flood_mask <- fab$lt(5)$And(dist_m$lte(500))$selfMask()
-  pop_flood <- .ee_num(pop_nat$updateMask(flood_mask)$unmask(0)$reduceRegion(
-    ee$Reducer$sum(), geom, scale = 100L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
-  )$get("pop_nat"))
-  
-  # ===== means (dataset-native scales) =====
-  era_img  <- era_bands_for_year(y)
-  prcp_img <- precip_for_year(y)
-  nl_img   <- nl_image_for_year(y)
-  ship_img <- vessels_img_for_year(y, aoi)         # reprojected to meters (10 km)
-  rwi_n500_img <- wealth_img_base$updateMask(m500) # NA by default unless asset
-  
-  # SAR: default to 0 unless INCLUDE_SAR
-  sar_ship <- 0
-  if (isTRUE(INCLUDE_SAR)) {
-    sar_img  <- sar_ship_idx_for_year(y, aoi)
-    sar_ship <- .ee_num(sar_img$reduceRegion(
-      ee$Reducer$mean(), geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
-    )$get("sar_ship"))
-    if (is.na(sar_ship)) sar_ship <- 0
-  }
-  
-  tmean    <- .ee_num(era_img$reduceRegion(ee$Reducer$mean(), geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4)$get("t_mean_c"))
-  hot30    <- .ee_num(era_img$reduceRegion(ee$Reducer$mean(), geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4)$get("hot_days_ge30"))
-  wind_p95 <- .ee_num(era_img$reduceRegion(ee$Reducer$mean(), geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4)$get("wind10m_p95"))
-  prcp     <- .ee_num(prcp_img$reduceRegion(ee$Reducer$mean(), geom, scale = 5000L,  maxPixels = 1e13, bestEffort = TRUE, tileScale = 4)$get("prcp"))
-  nl       <- .ee_num(nl_img$reduceRegion(ee$Reducer$mean(),  geom, scale = 500L,   maxPixels = 1e13, bestEffort = TRUE, tileScale = 4)$get("nl"))
-  rwi_n500 <- .ee_num(rwi_n500_img$reduceRegion(ee$Reducer$mean(), geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4)$get("wealth"))
-  
-  vess_km2 <- .ee_num(ship_img$select("vess_km2")$reduceRegion(
-    ee$Reducer$mean(), geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
-  )$get("vess_km2"))
-  gfw_imgs <- .ee_num(ship_img$select("gfw_imgs")$reduceRegion(
-    ee$Reducer$mean(), geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
-  )$get("gfw_imgs"))
-  vhours_sum <- .ee_num(ship_img$select("vhours_sum")$reduceRegion(
-    ee$Reducer$sum(),  geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
-  )$get("vhours_sum"))
-  gfw_eval_failed <- .ee_num(ship_img$select("gfw_eval_failed")$reduceRegion(
-    ee$Reducer$mean(), geom, scale = 10000L, maxPixels = 1e13, bestEffort = TRUE, tileScale = 4
-  )$get("gfw_eval_failed"))
-  
-  # derived client-side
-  water_any_share  <- if (!is.na(area_km2) && area_km2 > 0) wat_any / area_km2 else NA_real_
-  water_perm_share <- if (!is.na(area_km2) && area_km2 > 0) wat_perm / area_km2 else NA_real_
-  shore_dens       <- if (!is.na(area_km2) && area_km2 > 0) shore_km / area_km2 else NA_real_
-  crowd            <- if (!is.na(built_km2) && built_km2 > 0) pop_total / built_km2 else NA_real_
-  crowd_n500       <- if (!is.na(built_n500) && built_n500 > 0) pop_n500 / built_n500 else NA_real_
-  
-  # Coerce ships to 0 when there were no images over AOI
-  if (!is.na(gfw_imgs) && gfw_imgs == 0) {
-    vess_km2   <- 0
-    vhours_sum <- 0
-  }
-  
-  out <- tibble(
-    a0 = a0, a1 = a1, ac = adm1_code, yr = as.integer(y),
-    pop_total = pop_total, built_km2 = built_km2,
-    water_any_km2 = wat_any, water_perm_km2 = wat_perm,
-    water_any_share = water_any_share, water_perm_share = water_perm_share,
-    shoreline_km = shore_km, shore_dens = shore_dens,
-    pop_flood = pop_flood,
-    pop_n500 = pop_n500, crowd = crowd, crowd_n500 = crowd_n500, rwi_n500 = rwi_n500,
-    tmean = tmean, hot30 = hot30, wind_p95 = wind_p95, prcp = prcp, nl = nl,
-    vess_km2 = vess_km2, sar_ship = sar_ship,
-    gfw_imgs = gfw_imgs, vhours_sum = vhours_sum, gfw_eval_failed = gfw_eval_failed
-  )
-  print(out)
-  invisible(out)
-}
-
-
-# ---------------- convenience: pick Addis + 3 others (incl. coastal) ----------------
-pick_four_adm1 <- function(addis_code = "1227", coastal_threshold_km = 10) {
-  codes <- as.character(reticulate::py_to_r(regions_fc$aggregate_array("adm1_code")$getInfo()))
-  codes <- unique(codes)
-  out <- character(0)
-  if (addis_code %in% codes) out <- c(out, addis_code)
-  coast <- pick_coastal_adm1(threshold_km = coastal_threshold_km)
-  out <- unique(c(out, coast))
-  fill <- setdiff(codes, out)
-  out <- c(out, head(fill, 4 - length(out)))
-  unique(out)[1:min(4, length(unique(out)))]
-}
-
-# ---------------- RUN: Addis + 3 others (2021) ----------------
-adm1_list <- pick_four_adm1(addis_code = "1227", coastal_threshold_km = 25)
-cat("ADM1s chosen:", paste(adm1_list, collapse = ", "), "\n")
-
-qc_rows <- lapply(adm1_list, function(ac) run_qc_one_region_all_vars(y = 2021L, adm1_code = ac))
-options(tibble.print_max = Inf, tibble.width = Inf)
-qc_rows
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-#########################
-# 3) EE features (builders) — PROJECTION-SAFE (no 100 m)
-#########################
-
-# Ensure required R packages are available, then load quietly
-pkgs <- c("dplyr","tidyr","purrr","stringr","readr","glmnet","googledrive")
-to_install <- pkgs[!sapply(pkgs, requireNamespace, quietly = TRUE)]
-if (length(to_install)) install.packages(to_install)
-
-suppressPackageStartupMessages({
-  library(dplyr); library(tidyr); library(purrr)
-  library(stringr); library(readr); library(glmnet)
-})
-
-
-stopifnot(exists("gbd_sub"), exists("regions_fc"))
-stopifnot(nrow(gbd_sub) > 0)
-
-years <- sort(unique(gbd_sub$year))
-
-# ----------------- OPTIONAL external/community assets (set if available) -----------------
-RWI_IMAGE_ASSET    <- NULL   # e.g., "projects/your-proj/assets/rwi_2p4km_global"
-FLOOD_FC_ASSET     <- NULL   # e.g., "projects/your-proj/assets/global_flood_polys"
-CHILD_U5_SHARE_IMG <- NULL   # e.g., "projects/your-proj/assets/worldpop_child_share_u5" (0..1)
-
-# Heavy bands: vessels ON, SAR OFF
-INCLUDE_VESSELS <- TRUE
-INCLUDE_SAR     <- FALSE
-GFW_COLLECTION_ID <- "GFW/GFF/V1/vessel_hours"
-
-# ----------------- global knobs (COARSER) -----------------
-MAXPIX <- 1e13
-BUILD_SUM_SCALE  <- 5000L     # sums at ~5 km
-BUILD_MEAN_SCALE <- 50000L    # means at ~50 km
-ERA_DAILY_HOUR   <- 12L
-WATER_THRESH     <- 10
-
-# ----------------- projections (NO 100 m ANYWHERE) -----------------
-PROJ_SUM   <- ee$Projection("EPSG:4326")$atScale(BUILD_SUM_SCALE)   # ~5 km
-PROJ_MEAN  <- ee$Projection("EPSG:4326")$atScale(BUILD_MEAN_SCALE)  # ~50 km
-PROJ_M500  <- ee$Projection("EPSG:3857")$atScale(500)               # ~500 m
-
-# ----------------- helpers -----------------
-coarsen_mean <- function(img, proj) {
-  img$setDefaultProjection(proj)$reduceResolution(
-    reducer    = ee$Reducer$mean(),
-    bestEffort = TRUE,
-    maxPixels  = 65535
-  )$reproject(proj)
-}
-coarsen_sum <- function(img, proj) {
-  img$setDefaultProjection(proj)$reduceResolution(
-    reducer    = ee$Reducer$sum(),
-    bestEffort = TRUE,
-    maxPixels  = 65535
-  )$reproject(proj)
-}
-
-# ----------------- simplify regions + AOI -----------------
-regions_fc_simpl <- regions_fc$map(function(f) {
-  f <- ee$Feature(f)
-  f$setGeometry(f$geometry()$simplify(50000))  # heavier simplification
-})
-AOI_GEOM     <- ee$FeatureCollection(regions_fc)$geometry()
-AOI_BUFFER_M <- 5000L
-AOI_EXPANDED <- AOI_GEOM$buffer(AOI_BUFFER_M)
-
-# ----------------- datasets -----------------
-gsw    <- ee$Image("JRC/GSW1_4/GlobalSurfaceWater")
-occ    <- gsw$select("occurrence")
-sea    <- gsw$select("seasonality")
-chirps <- ee$ImageCollection("UCSB-CHG/CHIRPS/DAILY")
-era5   <- ee$ImageCollection("ECMWF/ERA5_LAND/HOURLY")
-viirs  <- ee$ImageCollection("NOAA/VIIRS/DNB/MONTHLY_V1/VCMSLCFG")
-dmsp   <- ee$ImageCollection("NOAA/DMSP-OLS/NIGHTTIME_LIGHTS")
-wpop   <- ee$ImageCollection("WorldPop/GP/100m/pop")
-
-# ----------------- water masks (coarse + 500 m) -----------------
-occ_coarse <- coarsen_mean(occ, PROJ_SUM)        # ~5 km occurrence
-water_any_coarse  <- occ_coarse$gt(WATER_THRESH)
-water_perm_coarse <- coarsen_mean(sea, PROJ_SUM)$eq(12)
-
-pxlen_m_coarse <- ee$Image$pixelArea()$sqrt()$reproject(PROJ_SUM)$setDefaultProjection(PROJ_SUM)
-canny_coarse <- ee$Algorithms$CannyEdgeDetector(water_any_coarse$selfMask()$toUint8(), threshold = 0.7, sigma = 1)
-edge_coarse  <- canny_coarse$focal_max(1)
-shore_m_coarse <- edge_coarse$gt(0)$multiply(pxlen_m_coarse)  # meters
-
-# IMPORTANT: clip before any reprojection; keep at 500 m
-occ_500 <- coarsen_mean(occ, PROJ_M500)$clip(AOI_EXPANDED)$reproject(PROJ_M500)
-sea_500 <- coarsen_mean(sea, PROJ_M500)$clip(AOI_EXPANDED)$reproject(PROJ_M500)
-any_mask_500  <- occ_500$gt(WATER_THRESH)$rename("any_water_500m")
-perm_mask_500 <- sea_500$eq(12)$rename("perm_water_500m")
-
-# ----------------- base area (km²) at 5 km -----------------
-area_km2_sumscale <- ee$Image$pixelArea()$divide(1e6)$reproject(PROJ_SUM)$setDefaultProjection(PROJ_SUM)
-
-# ----------------- ERA5: t_mean, hot_days, wind p95 (50 km) -----------------
-era_bands_for_year <- function(y) {
-  era_y <- era5$filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$
-    filter(ee$Filter$calendarRange(ERA_DAILY_HOUR, ERA_DAILY_HOUR, "hour"))$
-    select("temperature_2m","u_component_of_wind_10m","v_component_of_wind_10m")$
-    map(function(img){
-      t <- img$select("temperature_2m")$subtract(273.15)$rename("t2m")
-      s <- img$select("u_component_of_wind_10m")$hypot(img$select("v_component_of_wind_10m"))$rename("wind10m")
-      t$addBands(s)
-    })
-  t_mean   <- coarsen_mean(era_y$select("t2m")$mean()$rename("t_mean_c"), PROJ_MEAN)
-  hotdays  <- coarsen_mean(era_y$select("t2m")$map(function(i) i$gte(30))$sum()$rename("hot_days_ge30"), PROJ_MEAN)
-  wind_p95 <- coarsen_mean(era_y$select("wind10m")$reduce(ee$Reducer$percentile(list(95)))$rename("wind10m_p95"), PROJ_MEAN)
-  t_mean$addBands(hotdays)$addBands(wind_p95)
-}
-
-# ----------------- precipitation (50 km) -----------------
-precip_for_year <- function(y) {
-  prc <- chirps$filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$sum()$rename("precip_mm")
-  coarsen_mean(prc, PROJ_MEAN)
-}
-
-# ----------------- night lights (50 km) -----------------
-nl_image_for_year <- function(y) {
-  viirs_y <- viirs$filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$select("avg_rad")
-  nl_viirs  <- coarsen_mean(viirs_y$mean()$rename("night_lights"), PROJ_MEAN)
-  y_dmsp <- min(max(y, 2000), 2013)
-  dmsp_y <- dmsp$filter(ee$Filter$eq("year", y_dmsp))$select("stable_lights")
-  nl_dmsp  <- coarsen_mean(dmsp_y$mosaic()$toFloat()$rename("night_lights"), PROJ_MEAN)
-  ee$Image(ee$Algorithms$If(viirs_y$size()$gt(0), nl_viirs,
-                            ee$Algorithms$If(dmsp_y$size()$gt(0), nl_dmsp,
-                                             ee$Image$constant(0)$rename("night_lights")$reproject(PROJ_MEAN))))
-}
-
-# ----------------- population (WorldPop counts) at 5 km -----------------
-pop_sum_for_year <- function(y) {
-  y_pop <- min(max(y, 2000), 2020)
-  pop   <- wpop$filterDate(sprintf("%d-01-01", y_pop), sprintf("%d-12-31", y_pop))$mosaic()
-  coarsen_sum(pop$rename("pop_total"), PROJ_SUM)
-}
-
-# ----------------- wealth (RWI) -----------------
-.na_img <- ee$Image$constant(0)$updateMask(ee$Image$constant(0))  # all-NA fallback
-wealth_img <- if (is.null(RWI_IMAGE_ASSET) || !nzchar(RWI_IMAGE_ASSET)) {
-  .na_img$rename("wealth")$reproject(PROJ_MEAN)
-} else {
-  ee$Image(RWI_IMAGE_ASSET)$rename("wealth")$toFloat()$reproject(PROJ_MEAN)
-}
-
-# ----------------- GHSL built-up (P2023A) -----------------
-.snap_to_ghsl5 <- function(y) {
-  y5 <- round(as.integer(y) / 5) * 5
-  max(min(y5, 2030L), 1975L)
-}
-built_km2_sum_for_year <- function(y) {
-  y5 <- .snap_to_ghsl5(y)
-  ee$Image(sprintf("JRC/GHSL/P2023A/GHS_BUILT_S/%d", y5))$
-    select("built_surface")$divide(1e6)$rename("built_km2") |>
-    coarsen_sum(PROJ_SUM)
-}
-built_km2_500m_for_year <- function(y) {
-  y5 <- .snap_to_ghsl5(y)
-  ee$Image(sprintf("JRC/GHSL/P2023A/GHS_BUILT_S/%d", y5))$
-    select("built_surface")$divide(1e6)$rename("built_km2_500m")$
-    clip(AOI_EXPANDED)$reproject(PROJ_M500)
-}
-
-# ----------------- vessels (ENABLED, 50 km) -----------------
-# Ships: hardened to return zeros; FIXED the size==0 branch band rename bug
-vessels_img_for_year <- function(y, aoi) {
-  proj <- PROJ_M10000
-  
-  # helper to build 3 zero bands + flag
-  zero_triplet <- function() {
-    ee$Image$constant(list(0, 0, 0))$toFloat()$
-      rename(c("vess_km2","gfw_imgs","vhours_sum"))$reproject(proj)
-  }
-  flag_img <- function(v) ee$Image$constant(v)$toFloat()$rename("gfw_eval_failed")$reproject(proj)
-  
-  if (!INCLUDE_VESSELS) {
-    return(zero_triplet()$addBands(flag_img(0)))
-  }
-  
-  gfw <- ee$ImageCollection(GFW_COLLECTION_ID)$
-    filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$
-    filterBounds(aoi)
-  
-  # Robust client-side size/evaluation check
-  gfw_n <- suppressWarnings(tryCatch(
-    reticulate::py_to_r(gfw$size()$getInfo()), error = function(e) NA_integer_
-  ))
-  
-  if (is.na(gfw_n)) {
-    # Evaluation failed (e.g., permissions/TOU) → zeros with flag = 1
-    return(zero_triplet()$addBands(flag_img(1)))
-  }
-  if (gfw_n == 0) {
-    # Truly empty over AOI → zeros with flag = 0
-    return(zero_triplet()$addBands(flag_img(0)))
-  }
-  
-  # Aggregate when images exist
-  vh   <- gfw$sum()$unmask(0)$reproject(proj)     # vessel_hours (possibly multi-band)
-  vh1  <- ee$Image(ee$Algorithms$If(
-    vh$bandNames()$size()$gt(1),
-    vh$reduce(ee$Reducer$sum())$rename("vhours"),
-    vh$rename("vhours")))$reproject(proj)
-  pxk2 <- ee$Image$pixelArea()$divide(1e6)$reproject(proj)   # km²
-  vess <- vh1$divide(pxk2)$rename("vess_km2")$unmask(0)$reproject(proj)
-  imgs <- ee$Image$constant(gfw_n)$toFloat()$rename("gfw_imgs")$reproject(proj)
-  
-  vess$addBands(imgs)$addBands(vh1$rename("vhours_sum"))$
-    addBands(flag_img(0))$unmask(0)$reproject(proj)
-}
-
-
-# ----------------- SAR ship detection (DISABLED by default) -----------------
-sar_ship_idx_for_year <- function(y) {
-  if (!INCLUDE_SAR) return(ee$Image$constant(0)$rename("sar_ship_count_idx")$reproject(PROJ_MEAN))
-  s1 <- ee$ImageCollection("COPERNICUS/S1_GRD")$
-    filterBounds(AOI_EXPANDED)$
-    filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$
-    filter(ee$Filter$listContains("transmitterReceiverPolarisation","VV"))$
-    filter(ee$Filter$eq("instrumentMode","IW"))$
-    map(function(img){
-      vv <- img$select("VV")$resample("bilinear")$focal_median(1)
-      vv$clip(AOI_EXPANDED)$updateMask(any_mask_500)$gt(-10)$rename("ship_px")
-    })
-  total_obs <- s1$size()$toFloat()
-  sum_sig   <- s1$select("ship_px")$sum()$reproject(PROJ_MEAN)
-  ee$Image(ee$Algorithms$If(total_obs$gt(0), sum_sig$divide(total_obs)$rename("sar_ship_count_idx"),
-                            ee$Image$constant(0)$rename("sar_ship_count_idx")$reproject(PROJ_MEAN)))
-}
-
-# ----------------- flood-risk mask (500 m → 5 km) -----------------
-flood_mask_union <- {
-  if (is.null(FLOOD_FC_ASSET) || !nzchar(FLOOD_FC_ASSET)) {
-    fab <- ee$ImageCollection("projects/sat-io/open-datasets/FABDEM")$
-      select("b1")$mosaic()$clip(AOI_EXPANDED)
-    low5 <- fab$lt(5)  # < 5 m a.s.l.
-    dist_any <- any_mask_500$distance(ee$Kernel$euclidean(1))
-    low5$And(dist_any$lte(500))$selfMask()$rename("flood_risk_fallback")
-  } else {
-    ee$Image$paint(ee$FeatureCollection(FLOOD_FC_ASSET), 1)$selfMask()$clip(AOI_EXPANDED)
-  }
-}
-
-# ----------------- children U5 share (0..1) -----------------
-child_u5_share <- if (is.null(CHILD_U5_SHARE_IMG) || !nzchar(CHILD_U5_SHARE_IMG)) {
-  ee$Image$constant(0.12)$toFloat()$rename("child_u5_share")$reproject(PROJ_M500)
-} else {
-  ee$Image(CHILD_U5_SHARE_IMG)$toFloat()$rename("child_u5_share")$reproject(PROJ_M500)
-}
-
-# ----------------- yearly stack -----------------
-yearly_images <- function(y) {
-  era <- era_bands_for_year(y)
-  prc <- precip_for_year(y)
-  nl  <- nl_image_for_year(y)
-  pop <- pop_sum_for_year(y)
-  ves <- vessels_img_for_year(y)
-  sar <- sar_ship_idx_for_year(y)
-  
-  water_any_km2  <- water_any_coarse$multiply(area_km2_sumscale)$rename("water_any_km2")
-  water_perm_km2 <- water_perm_coarse$multiply(area_km2_sumscale)$rename("water_perm_km2")
-  shoreline_km   <- shore_m_coarse$divide(1000)$rename("shoreline_km")
-  built_km2      <- built_km2_sum_for_year(y)$select("built_km2")
-  
-  ee$Image(0)$
-    addBands(area_km2_sumscale$rename("area_km2"))$
-    addBands(water_any_km2)$addBands(water_perm_km2)$addBands(shoreline_km)$
-    addBands(pop)$addBands(built_km2)$
-    addBands(era$select(c("t_mean_c","hot_days_ge30","wind10m_p95")))$
-    addBands(prc)$addBands(nl)$addBands(wealth_img)$
-    addBands(ves)$addBands(sar)$
-    set("year", y)
-}
-
-# ----------------- near-water population/U5/built (500 m → 5 km) -----------------
-NEAR_100_M <- 200L   # ~0.2 km on 500 m grid
-NEAR_500_M <- 800L   # ~0.8 km on 500 m grid
-
-nearwater_pop_children_image <- function(y) {
-  y_pop <- min(max(as.integer(y), 2000L), 2020L)
-  pop_native_500 <- wpop$
-    filterDate(sprintf('%d-01-01', y_pop), sprintf('%d-12-31', y_pop))$
-    mosaic()$rename('pop_native')$clip(AOI_EXPANDED)$reproject(PROJ_M500)
-  
-  dist_any_500 <- any_mask_500$distance(ee$Kernel$euclidean(1))
-  m100 <- dist_any_500$lte(NEAR_100_M)
-  m500 <- dist_any_500$lte(NEAR_500_M)
-  
-  u5_500  <- pop_native_500$multiply(child_u5_share$reproject(PROJ_M500))$rename("u5_native")
-  
-  pop_any_100_500 <- pop_native_500$updateMask(m100)$rename('pop_near_any_100m_count')
-  pop_any_500_500 <- pop_native_500$updateMask(m500)$rename('pop_near_any_500m_count')
-  u5_any_100_500  <- u5_500$updateMask(m100)$rename('u5_near_any_100m_count')
-  u5_any_500_500  <- u5_500$updateMask(m500)$rename('u5_near_any_500m_count')
-  
-  built_km2_500m <- built_km2_500m_for_year(y)$reproject(PROJ_M500)
-  b100_500 <- built_km2_500m$updateMask(m100)$rename("built_km2_near_any_100m")
-  b500_500 <- built_km2_500m$updateMask(m500)$rename("built_km2_near_any_500m")
-  
-  # COARSEN to 5 km for reducers
-  ee$Image$cat(
-    coarsen_sum(pop_any_100_500, PROJ_SUM),
-    coarsen_sum(pop_any_500_500, PROJ_SUM),
-    coarsen_sum(u5_any_100_500,  PROJ_SUM),
-    coarsen_sum(u5_any_500_500,  PROJ_SUM),
-    coarsen_sum(b100_500,        PROJ_SUM),
-    coarsen_sum(b500_500,        PROJ_SUM)
-  )
-}
-
-#########################
-# 4’) EE → Google Drive (free) + optional R download  (SAFE POLLER, super light)
-#########################
-
-suppressPackageStartupMessages({
-  library(googledrive); library(readr); library(dplyr); library(stringr)
-  library(reticulate)
-})
-
-`%||%` <- function(a, b) if (!is.null(a)) a else b
-
-# --- Drive auth ---
-drive_user_email  <- "ryan_essex@hotmail.com"
-options(gargle_oauth_email = drive_user_email, gargle_oauth_cache = TRUE)
-googledrive::drive_auth(email = drive_user_email)
-
-# --- Ensure (exactly one) Drive folder exists and is used for ALL exports ---
-drive_folder_name <- "ee_drowning_exports"
-
-ensure_single_drive_folder <- function(name = drive_folder_name) {
-  # 1) Pre-create (avoids EE race that makes duplicates)
-  drs <- suppressMessages(googledrive::drive_get(name))
-  if (nrow(drs) == 0) {
-    drs <- googledrive::drive_mkdir(name)
-    Sys.sleep(1)  # tiny pause so EE sees it
-  }
-  # 2) If somehow duplicates exist, stop (so we don’t spray files around)
-  drs <- suppressMessages(googledrive::drive_get(name))
-  if (nrow(drs) > 1) {
-    stop(sprintf(
-      "Multiple Drive folders named '%s' exist (%d). Rename or remove duplicates, then re-run.",
-      name, nrow(drs)
-    ))
-  }
-  drs
-}
-
-drive_folder_dribble <- ensure_single_drive_folder(drive_folder_name)
-
-
-# --- Ensure (exactly one) Drive folder exists and is used for ALL exports ---
-drive_folder_name <- "ee_drowning_exports"
-
-ensure_single_drive_folder <- function(name = drive_folder_name) {
-  # 1) Pre-create (avoids EE race that makes duplicates)
-  drs <- suppressMessages(googledrive::drive_get(name))
-  if (nrow(drs) == 0) {
-    drs <- googledrive::drive_mkdir(name)
-    Sys.sleep(1)  # tiny pause so EE sees it
-  }
-  # 2) If somehow duplicates exist, stop (so we don’t spray files around)
-  drs <- suppressMessages(googledrive::drive_get(name))
-  if (nrow(drs) > 1) {
-    stop(sprintf(
-      "Multiple Drive folders named '%s' exist (%d). Rename or remove duplicates, then re-run.",
-      name, nrow(drs)
-    ))
-  }
-  drs
-}
-
-drive_folder_dribble <- ensure_single_drive_folder(drive_folder_name)
-
-
-# --- Ensure Drive folder exists ---
-drive_folder_name <- "ee_drowning_exports"
-ensure_drive_folder <- function(name = drive_folder_name) {
-  dr <- suppressMessages(googledrive::drive_get(name))
-  if (nrow(dr) == 0) dr <- googledrive::drive_mkdir(name)
-  dr
-}
-drive_folder_dribble <- ensure_drive_folder(drive_folder_name)
-
-# --- Feature reducer for a given year (pre-coarsened bands, tileScale<=16) ---
-ee_fc_for_year <- function(y) {
-  y <- as.integer(y)
-  img  <- yearly_images(y)
-  near <- nearwater_pop_children_image(y)  # already at PROJ_SUM (5 km)
-  
-  # distance at ~500 m to build wealth-near masks, then coarsen to PROJ_MEAN (50 km)
-  dist_any_500 <- any_mask_500$distance(ee$Kernel$euclidean(1))
-  wealth_near100_500 <- wealth_img$updateMask(dist_any_500$lte(NEAR_100_M))$rename("wealth_near100m")
-  wealth_near500_500 <- wealth_img$updateMask(dist_any_500$lte(NEAR_500_M))$rename("wealth_near500m")
-  wealth_near100 <- coarsen_mean(wealth_near100_500, PROJ_MEAN)
-  wealth_near500 <- coarsen_mean(wealth_near500_500, PROJ_MEAN)
-  
-  # Flood-risk population: compute at 500 m, then COARSEN to PROJ_SUM (5 km)
-  y_pop <- min(max(y, 2000L), 2020L)
-  pop_native_500 <- wpop$
-    filterDate(sprintf('%d-01-01', y_pop), sprintf('%d-12-31', y_pop))$
-    mosaic()$rename('pop_native')$clip(AOI_EXPANDED)$reproject(PROJ_M500)
-  pop_in_flood_mask_500 <- pop_native_500$updateMask(flood_mask_union$reproject(PROJ_M500))$
-    rename("people_in_flood_risk_count")
-  pop_in_flood_mask <- coarsen_sum(pop_in_flood_mask_500, PROJ_SUM)
-  
-  # --- reducers see only 5 km (sums) and 50 km (means) images ---
-  sum_bands <- ee$Image$cat(
-    img$select(c("area_km2","water_any_km2","water_perm_km2","shoreline_km","pop_total","built_km2")),
-    near$select(c("pop_near_any_100m_count","pop_near_any_500m_count",
-                  "u5_near_any_100m_count","u5_near_any_500m_count",
-                  "built_km2_near_any_100m","built_km2_near_any_500m")),
-    pop_in_flood_mask
-  )
-  
-  mean_bands <- ee$Image$cat(
-    img$select(c("t_mean_c","hot_days_ge30","wind10m_p95","precip_mm","night_lights",
-                 "wealth","vessels_km2_mean","sar_ship_count_idx")),
-    wealth_near100, wealth_near500
-  )
-  
-  sum_fc <- sum_bands$reduceRegions(
-    collection = regions_fc_simpl, reducer = ee$Reducer$sum(),
-    scale = BUILD_SUM_SCALE, tileScale = 16L
-  )
-  
-  mean_fc <- mean_bands$reduceRegions(
-    collection = regions_fc_simpl, reducer = ee$Reducer$mean(),
-    scale = BUILD_MEAN_SCALE, tileScale = 16L
-  )
-  
-  joined <- ee$Join$inner()$apply(
-    sum_fc, mean_fc, ee$Filter$equals(leftField='adm1_code', rightField='adm1_code')
-  )
-  
-  out_fc <- ee$FeatureCollection(
-    joined$map(function(j) {
-      l <- ee$Feature(j$get('primary')); r <- ee$Feature(j$get('secondary'))
-      f <- ee$Feature(NULL, l$toDictionary()$combine(r$toDictionary()))
-      
-      getN <- function(feat, k) ee$Number(ee$Algorithms$If(feat$propertyNames()$contains(k), feat$get(k), 0))
-      
-      area <- getN(f,"area_km2_sum"); shore <- getN(f,"shoreline_km_sum")
-      waterA <- getN(f,"water_any_km2_sum"); waterP <- getN(f,"water_perm_km2_sum")
-      popT <- getN(f,"pop_total_sum"); builtA <- getN(f,"built_km2_sum")
-      
-      pop100 <- getN(f,"pop_near_any_100m_count_sum")
-      pop500 <- getN(f,"pop_near_any_500m_count_sum")
-      u5_100 <- getN(f,"u5_near_any_100m_count_sum")
-      u5_500 <- getN(f,"u5_near_any_500m_count_sum")
-      b100 <- getN(f,"built_km2_near_any_100m_sum")
-      b500 <- getN(f,"built_km2_near_any_500m_sum")
-      floodp <- getN(f,"people_in_flood_risk_count_sum")
-      
-      water_any_share      <- ee$Algorithms$If(area$gt(0), waterA$divide(area), 0)
-      water_perm_share     <- ee$Algorithms$If(area$gt(0), waterP$divide(area), 0)
-      shoreline_km_per_km2 <- ee$Algorithms$If(area$gt(0), shore$divide(area), 0)
-      
-      # server-side NaN for undefined crowding
-      nan_num <- ee$Number(0)$divide(ee$Number(0))
-      crowding_overall <- ee$Algorithms$If(builtA$gt(0), popT$divide(builtA), nan_num)
-      crowding_100m    <- ee$Algorithms$If(b100$gt(0),  pop100$divide(b100),  nan_num)
-      crowding_500m    <- ee$Algorithms$If(b500$gt(0),  pop500$divide(b500),  nan_num)
-      
-      f$setMulti(ee$Dictionary(list(
-        year = y,
-        area_km2 = area, shoreline_km = shore,
-        water_any_km2 = waterA, water_any_share = water_any_share,
-        water_perm_km2 = waterP, water_perm_share = water_perm_share,
-        shoreline_km_per_km2 = shoreline_km_per_km2,
-        pop_total = popT,
-        pop_near_any_100m = pop100, pop_near_any_500m = pop500,
-        u5_near_any_100m = u5_100, u5_near_any_500m = u5_500,
-        crowding = crowding_overall,
-        crowding_near_any_100m = crowding_100m,
-        crowding_near_any_500m = crowding_500m,
-        people_in_flood_risk = floodp,
-        t_mean_c      = f$get("t_mean_c_mean"),
-        hot_days_ge30 = f$get("hot_days_ge30_mean"),
-        wind10m_p95   = f$get("wind10m_p95_mean"),
-        precip_mm     = f$get("precip_mm_mean"),
-        night_lights  = f$get("night_lights_mean"),
-        wealth_mean   = f$get("wealth_mean"),
-        wealth_near_any_100m = f$get("wealth_near100m_mean"),
-        wealth_near_any_500m = f$get("wealth_near500m_mean"),
-        vessels_km2_mean = f$get("vessels_km2_mean_mean"),
-        sar_ship_count_idx = f$get("sar_ship_count_idx_mean")
-      )))
-    })
-  )
-  
-  out_fc$select(c(
-    'adm0_name','adm1_name','adm1_code','year',
-    'area_km2','shoreline_km','shoreline_km_per_km2',
-    'water_any_km2','water_any_share','water_perm_km2','water_perm_share',
-    'pop_total',
-    'pop_near_any_100m','pop_near_any_500m',
-    'u5_near_any_100m','u5_near_any_500m',
-    'crowding','crowding_near_any_100m','crowding_near_any_500m',
-    'people_in_flood_risk',
-    't_mean_c','hot_days_ge30','wind10m_p95','precip_mm','night_lights',
-    'wealth_mean','wealth_near_any_100m','wealth_near_any_500m',
-    'vessels_km2_mean','sar_ship_count_idx'
-  ))
-}
-
-# --- Export a year to Drive ---
-ee_export_year_to_drive <- function(y, folder = drive_folder_name, prefix = "drowning_features_") {
-  fc  <- ee_fc_for_year(y)
-  task <- ee$batch$Export$table$toDrive(
-    collection      = fc,
-    description     = sprintf("drown_%s", y),
-    folder          = folder,
-    fileNamePrefix  = sprintf("%s%d", prefix, as.integer(y)),
-    fileFormat      = "CSV"
-  ); task$start(); task
-}
-
-# --- Poller (tileScales fixed <= 16) ---
-reticulate::py_run_string("import ee")
-reticulate::py_run_string("
-def _ee_task_state(t):
-    try:
-        st = ee.data.getTaskStatus(t.id)[0]
-        return {'state': str(st.get('state','UNKNOWN')),
-                'description': str(st.get('description','')),
-                'id': str(st.get('id',''))}
-    except Exception:
-        return {'state':'UNKNOWN','description':'','id':''}
-")
-.ee_state_fn <- reticulate::py_eval("_ee_task_state")
-
-ee_wait_task_safe <- function(task, poll_sec = 12) {
-  repeat {
-    st <- try(.ee_state_fn(task), silent = TRUE)
-    if (inherits(st, "try-error") || is.null(st)) {
-      cat(format(Sys.time()), "  [poll] status error; continuing…\n")
-      Sys.sleep(poll_sec); next
-    }
-    cat(format(Sys.time()), "  ", st$description, " → ", st$state, "\n", sep = "")
-    if (st$state %in% c("COMPLETED","FAILED","CANCELLED")) return(invisible(st))
-    Sys.sleep(poll_sec)
-  }
-}
-
-launch_drive_exports <- function(years, batch_size = 6, poll = TRUE, poll_sec = 12) {
-  yrs <- sort(unique(as.integer(years)))
-  tasks_all <- list()
-  for (i in seq(1, length(yrs), by = batch_size)) {
-    chunk <- yrs[i:min(i + batch_size - 1, length(yrs))]
-    message("Submitting years: ", paste(chunk, collapse = ", "))
-    tasks <- lapply(chunk, ee_export_year_to_drive)
-    tasks_all <- c(tasks_all, tasks)
-    if (poll) invisible(lapply(tasks, ee_wait_task_safe, poll_sec = poll_sec))
-  }
-  invisible(tasks_all)
-}
-
-# ---- Drive list / download helpers ----
-drive_list_exports <- function(folder_dribble = drive_folder_dribble, prefix = "drowning_features_") {
-  fld <- folder_dribble
-  if (nrow(fld) != 1) {
-    message("Drive folder not found (yet)."); return(dplyr::tibble())
-  }
-  googledrive::drive_ls(path = fld) |>
-    dplyr::transmute(
-      name, id,
-      size_bytes = suppressWarnings(as.numeric(drive_resource$size)),
-      modified   = as.POSIXct(drive_resource$modifiedTime),
-      year       = readr::parse_integer(stringr::str_extract(name, "\\d{4}"))
-    ) |>
-    dplyr::filter(grepl(paste0('^', prefix, '\\\\d{4}\\\\.csv$'), name))
-}
-
-local_export_dir <- "C:/Users/ryan_/Documents/R/india-surface-water/ee_exports"
-dir.create(local_export_dir, recursive = TRUE, showWarnings = FALSE)
-
-download_drive_exports <- function(folder_dribble = drive_folder_dribble, prefix = "drowning_features_") {
-  files <- drive_list_exports(folder_dribble, prefix)
-  if (nrow(files) == 0) return(invisible(NULL))
-  for (i in seq_len(nrow(files))) {
-    nm <- files$name[i]; out <- file.path(local_export_dir, nm)
-    if (!file.exists(out)) googledrive::drive_download(file = files$id[i], path = out, overwrite = TRUE)
-  }
-  invisible(TRUE)
-}
-
-reticulate::py_run_string("
-import ee
-def _ee_get_small(t):
-    try:
-        st = ee.data.getTaskStatus(t.id)[0]
-        return [ str(st.get('description','')), str(st.get('id','')), str(st.get('state','')), str(st.get('error_message','')) ]
-    except Exception:
-        return ['','','UNKNOWN','']
-")
-.py_get_small <- reticulate::py_eval("_ee_get_small")
-
-ee_tasks_status_all_safe <- function() {
-  lst <- try(ee$batch$Task$list(), silent = TRUE)
-  if (inherits(lst, 'try-error') || is.null(lst)) return(dplyr::tibble())
-  rows <- lapply(lst, function(t) .py_get_small(t))
-  if (!length(rows)) return(dplyr::tibble())
-  M <- do.call(rbind, rows)
-  dplyr::tibble(
-    description = M[,1],
-    id          = M[,2],
-    state       = M[,3],
-    error       = dplyr::na_if(M[,4], "")
-  )
-}
-
-ee_progress_summary <- function(target_years, folder_dribble = drive_folder_dribble) {
-  tdf <- ee_tasks_status_all_safe()
-  ddf <- drive_list_exports(folder_dribble)
-  tibble::tibble(
-    metric = c("Target years","Running/Queued in EE","Done in Drive"),
-    values = c(
-      paste(sort(unique(as.integer(target_years))), collapse=", "),
-      paste(sort(unique(readr::parse_integer(stringr::str_extract(tdf$description, "\\\\d{4}"))[tdf$state %in% c("READY","RUNNING")])), collapse=", ") %||% "(none)",
-      paste(sort(unique(ddf$year)), collapse=", ") %||% "(none)"
-    )
-  )
-}
-
-
-# Make sure your Drive folder exists (Block 4 defines these)
-drive_folder_name <- "ee_drowning_exports"
-drive_folder_dribble <- ensure_drive_folder(drive_folder_name)
-
-# Kick off exports for all available years, no polling
-# (submits every year in a single batch)
-tasks <- launch_drive_exports(
-  years,
-  batch_size = length(years),  # submit all years together
-  poll = FALSE,                # do NOT poll
-  poll_sec = 12                # ignored when poll=FALSE
-)
-
-# Optional: quick snapshot of task states any time
-#ee_tasks_status_all_safe()
-
-# Optional: summary of what’s queued/running/done (by year)
-#ee_progress_summary(years)
-
-
-
-
-#####################################################################
-## Download
-#####################################################################
-
-# --- List/Download helpers (unchanged) ---
-drive_list_exports <- function(folder_dribble = drive_folder_dribble, prefix = "drowning_features_") {
-  fld <- folder_dribble
-  if (nrow(fld) != 1) {
-    message("Drive folder not found (yet)."); return(dplyr::tibble())
-  }
-  googledrive::drive_ls(path = fld) |>
-    dplyr::transmute(
-      name, id,
-      size_bytes = suppressWarnings(as.numeric(drive_resource$size)),
-      modified   = as.POSIXct(drive_resource$modifiedTime),
-      year       = readr::parse_integer(stringr::str_extract(name, "\\d{4}"))
-    ) |>
-    dplyr::filter(grepl(paste0('^', prefix, '\\\\d{4}\\\\.csv$'), name))
-}
-
-local_export_dir <- "C:/Users/ryan_/Documents/R/india-surface-water/ee_exports"
-dir.create(local_export_dir, recursive = TRUE, showWarnings = FALSE)
-
-download_drive_exports <- function(folder_dribble = drive_folder_dribble, prefix = "drowning_features_") {
-  files <- drive_list_exports(folder_dribble, prefix)
-  if (nrow(files) == 0) return(invisible(NULL))
-  for (i in seq_len(nrow(files))) {
-    nm <- files$name[i]; out <- file.path(local_export_dir, nm)
-    if (!file.exists(out)) googledrive::drive_download(file = files$id[i], path = out, overwrite = TRUE)
-  }
-  invisible(TRUE)
-}
-
-reticulate::py_run_string("
-import ee
-def _ee_get_small(t):
-    try:
-        st = ee.data.getTaskStatus(t.id)[0]
-        return [ str(st.get('description','')), str(st.get('id','')), str(st.get('state','')), str(st.get('error_message','')) ]
-    except Exception:
-        return ['','','UNKNOWN','']
-")
-.py_get_small <- reticulate::py_eval("_ee_get_small")
-
-ee_tasks_status_all_safe <- function() {
-  lst <- try(ee$batch$Task$list(), silent = TRUE)
-  if (inherits(lst, 'try-error') || is.null(lst)) return(dplyr::tibble())
-  rows <- lapply(lst, function(t) .py_get_small(t))
-  if (!length(rows)) return(dplyr::tibble())
-  M <- do.call(rbind, rows)
-  dplyr::tibble(
-    description = M[,1],
-    id          = M[,2],
-    state       = M[,3],
-    error       = dplyr::na_if(M[,4], "")
-  )
-}
-
-ee_progress_summary <- function(target_years, folder_dribble = drive_folder_dribble) {
-  tdf <- ee_tasks_status_all_safe()
-  ddf <- drive_list_exports(folder_dribble)
-  tibble::tibble(
-    metric = c("Target years","Running/Queued in EE","Done in Drive"),
-    values = c(
-      paste(sort(unique(as.integer(target_years))), collapse=", "),
-      paste(sort(unique(readr::parse_integer(stringr::str_extract(tdf$description, "\\\\d{4}"))[tdf$state %in% c("READY","RUNNING")])), collapse=", ") %||% "(none)",
-      paste(sort(unique(ddf$year)), collapse=", ") %||% "(none)"
-    )
-  )
-}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-### OLD STEPS - WORKING
-
-#########################
-# 3) EE features (builders) — ULTRA LIGHT (projection-safe)
-#########################
-
-suppressPackageStartupMessages({
-  library(dplyr); library(tidyr); library(purrr)
-  library(stringr); library(readr); library(glmnet)
-})
-
-stopifnot(exists("gbd_sub"), exists("regions_fc"))
-stopifnot(nrow(gbd_sub) > 0)
-
-years <- sort(unique(gbd_sub$year))
-
-# ----------------- global knobs -----------------
-MAXPIX <- 1e13
-
-# Build/coarsen scale for images (meters)
-BUILD_SUM_SCALE  <- 2000L    # used for area/pop *sums*
-BUILD_MEAN_SCALE <- 20000L   # used for precip/tmean/nlights/hotdays *means*
-
-# ERA & water controls
-ERA_DAILY_HOUR <- 12L        # 12 UTC only (≈365 imgs/yr)
-WATER_THRESH   <- 10         # GSW occurrence threshold (0..100)
-
-# Standard projections for stability
-PROJ_SUM  <- ee$Projection("EPSG:4326")$atScale(BUILD_SUM_SCALE)
-PROJ_MEAN <- ee$Projection("EPSG:4326")$atScale(BUILD_MEAN_SCALE)
-
-# Base area image (km^2) at the sum scale
-area_km2_sumscale <- ee$Image$pixelArea()$divide(1e6)$reproject(PROJ_SUM)$setDefaultProjection(PROJ_SUM)
-
-# ----------------- datasets -----------------
-gsw   <- ee$Image("JRC/GSW1_4/GlobalSurfaceWater")
-occ   <- gsw$select("occurrence")      # 0..100
-sea   <- gsw$select("seasonality")     # 0..12
-
-chirps <- ee$ImageCollection("UCSB-CHG/CHIRPS/DAILY")
-era5   <- ee$ImageCollection("ECMWF/ERA5_LAND/HOURLY")
-viirs  <- ee$ImageCollection("NOAA/VIIRS/DNB/MONTHLY_V1/VCMSLCFG")
-dmsp   <- ee$ImageCollection("NOAA/DMSP-OLS/NIGHTTIME_LIGHTS")
-wpop   <- ee$ImageCollection("WorldPop/GP/100m/pop")
-
-# ----------------- coarsening helpers (projection-safe) -----------------
-coarsen_mean <- function(img, proj) {
-  img$setDefaultProjection(proj)$
-    reduceResolution(reducer = ee$Reducer$mean(), maxPixels = 65535)$
-    reproject(proj)
-}
-coarsen_sum <- function(img, proj) {
-  img$setDefaultProjection(proj)$
-    reduceResolution(reducer = ee$Reducer$sum(),  maxPixels = 65535)$
-    reproject(proj)
-}
-
-# ----------------- water masks (coarse) -----------------
-# Reduce occurrence to PROJ_SUM, then threshold in 0..100 domain
-occ_coarse <- coarsen_mean(occ, PROJ_SUM)
-water_any_coarse  <- occ_coarse$gt(WATER_THRESH)
-water_perm_coarse <- coarsen_mean(sea, PROJ_SUM)$eq(12)
-
-# ----------------- shoreline (on coarse any-water mask) -----------------
-pxlen_m_coarse <- ee$Image$pixelArea()$sqrt()$reproject(PROJ_SUM)$setDefaultProjection(PROJ_SUM)
-canny_coarse <- ee$Algorithms$CannyEdgeDetector(
-  image = water_any_coarse$selfMask()$toUint8(), threshold = 0.7, sigma = 1
-)
-edge_coarse  <- canny_coarse$focal_max(1)
-shore_m_coarse <- edge_coarse$gt(0)$multiply(pxlen_m_coarse)  # meters
-
-# ----------------- ERA5 daily 12:00 UTC → mean temp & hot days -----------------
-era_bands_for_year <- function(y) {
-  era_y <- era5$filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$
-    filter(ee$Filter$calendarRange(ERA_DAILY_HOUR, ERA_DAILY_HOUR, "hour"))$
-    select("temperature_2m")$
-    map(function(img) img$subtract(273.15)$rename("t2m"))
-  t_mean  <- coarsen_mean(era_y$mean()$rename("t_mean_c"), PROJ_MEAN)
-  hotdays <- coarsen_mean(era_y$map(function(img) img$gte(30))$sum()$rename("hot_days_ge30"), PROJ_MEAN)
-  t_mean$addBands(hotdays)
-}
-
-# ----------------- precipitation (CHIRPS) annual total -----------------
-precip_for_year <- function(y) {
-  prc <- chirps$filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$sum()$rename("precip_mm")
-  coarsen_mean(prc, PROJ_MEAN)
-}
-
-# ----------------- night lights (VIIRS mean, DMSP fallback) -----------------
-nl_image_for_year <- function(y) {
-  viirs_y <- viirs$filterDate(sprintf("%d-01-01", y), sprintf("%d-12-31", y))$select("avg_rad")
-  has_viirs <- viirs_y$size()$gt(0)
-  nl_viirs  <- coarsen_mean(viirs_y$mean()$rename("night_lights"), PROJ_MEAN)
-  y_dmsp <- min(max(y, 2000), 2013)
-  dmsp_y <- dmsp$filter(ee$Filter$eq("year", y_dmsp))$select("stable_lights")
-  has_dmsp <- dmsp_y$size()$gt(0)
-  nl_dmsp  <- coarsen_mean(dmsp_y$mosaic()$toFloat()$rename("night_lights"), PROJ_MEAN)
-  nl_zero  <- ee$Image$constant(0)$rename("night_lights")$reproject(PROJ_MEAN)$setDefaultProjection(PROJ_MEAN)
-  ee$Image(ee$Algorithms$If(has_viirs, nl_viirs,
-                            ee$Algorithms$If(has_dmsp, nl_dmsp, nl_zero)))
-}
-
-# ----------------- population (WorldPop counts) at sum scale -----------------
-pop_sum_for_year <- function(y) {
-  y_pop <- min(max(y, 2000), 2020)
-  pop   <- wpop$filterDate(sprintf("%d-01-01", y_pop), sprintf("%d-12-31", y_pop))$mosaic()
-  coarsen_sum(pop$rename("pop_total"), PROJ_SUM)   # keep as counts at 2 km grid
-}
-
-# ----------------- yearly stack with consistent bands -----------------
-yearly_images <- function(y) {
-  era   <- era_bands_for_year(y)
-  prc   <- precip_for_year(y)
-  nl    <- nl_image_for_year(y)
-  pop   <- pop_sum_for_year(y)
-  
-  # km^2 bands for sums (already at PROJ_SUM)
-  water_any_km2  <- water_any_coarse$multiply(area_km2_sumscale)$rename("water_any_km2")
-  water_perm_km2 <- water_perm_coarse$multiply(area_km2_sumscale)$rename("water_perm_km2")
-  shoreline_km   <- shore_m_coarse$divide(1000)$rename("shoreline_km")
-  
-  ee$Image(0)$
-    # sum bands
-    addBands(area_km2_sumscale$rename("area_km2"))$
-    addBands(water_any_km2)$
-    addBands(water_perm_km2)$
-    addBands(shoreline_km)$
-    addBands(pop)$
-    # mean bands
-    addBands(era$select(c("t_mean_c","hot_days_ge30")))$
-    addBands(prc)$
-    addBands(nl)$
-    set("year", y)
-}
-
-# ----------------- simplify GAUL geometries (10 km) -----------------
-regions_fc_simpl <- regions_fc$map(function(f) {
-  f <- ee$Feature(f)
-  f$setGeometry(f$geometry()$simplify(10000))
-})
-
-#########################
-# 4’) EE → Google Drive (free) + optional R download  (SAFE POLLER)
-#########################
-
-suppressPackageStartupMessages({
-  library(googledrive); library(readr); library(dplyr); library(stringr)
-  library(reticulate)
-})
-
-`%||%` <- function(a, b) if (!is.null(a)) a else b
-
-# --- Drive auth (non-interactive after first time) ---
-drive_user_email  <- "ryan_essex@hotmail.com"   # <- change if needed
-options(gargle_oauth_email = drive_user_email, gargle_oauth_cache = TRUE)
-googledrive::drive_auth(email = drive_user_email)
-
-# --- Ensure Drive folder exists ---
-drive_folder_name <- "ee_drowning_exports"      # <- change if you like
-ensure_drive_folder <- function(name = drive_folder_name) {
-  dr <- suppressMessages(googledrive::drive_get(name))
-  if (nrow(dr) == 0) {
-    message("Creating Drive folder: ", name)
-    dr <- googledrive::drive_mkdir(name)
-  }
-  dr
-}
-drive_folder_dribble <- ensure_drive_folder(drive_folder_name)
-
-# ========= New: helpers for “population near water” (100m / 500m) =========
-# Assumed band names returned by yearly_images():
-POP_BAND       <- "pop_count"        # per-pixel population counts
-ANY_MASK_BAND  <- "water_any_mask"   # 0/1 any water
-PERM_MASK_BAND <- "water_perm_mask"  # 0/1 permanent water
-
-# Python helpers to build near-water population counts
-reticulate::py_run_string("
-import ee
-
-def _make_proj_m(scale_m=100):
-    # metric projection for distance calculations
-    return ee.Projection('EPSG:3857').atScale(scale_m)
-
-def _pop_near_water(pop_img, water_mask, distances_m=(100,500), proj=None):
-    # Ensure binary mask and a metric projection before distance()
-    m = water_mask.gt(0)
-    if proj is not None:
-        m = m.reproject(proj=proj, scale=proj.nominalScale())
-    # Compute distance-to-water in meters (reproject for consistent meters)
-    d = m.Not().distance(ee.Kernel.euclidean(1))
-    if proj is not None:
-        d = d.reproject(proj=proj, scale=proj.nominalScale())
-    # Build masked pop bands for each threshold
-    out = {}
-    for dist in distances_m:
-        band = f'pop_within_{dist}m'
-        mask = d.lte(dist)
-        out[band] = pop_img.updateMask(mask).rename(band)
-    return ee.Image.cat([out[k] for k in sorted(out.keys())])
-")
-.ee_make_proj_m    <- reticulate::py_eval("_make_proj_m")
-.ee_pop_near_water <- reticulate::py_eval("_pop_near_water")
-
-# --- Build final FeatureCollection for a year (re-uses yearly_images & regions_fc_simpl) ---
-ee_fc_for_year <- function(y) {
-  img <- yearly_images(as.integer(y))
-  
-  proj_m <- ee$Projection('EPSG:3857')$atScale(100)
-  
-  # WorldPop at ~100 m
-  y_pop <- min(max(as.integer(y), 2000L), 2020L)
-  pop_native <- wpop$
-    filterDate(sprintf('%d-01-01', y_pop), sprintf('%d-12-31', y_pop))$
-    mosaic()$
-    rename('pop_native')$
-    reproject(proj_m)
-  
-  # Water masks on the same 100 m metric grid
-  occ_100 <- coarsen_mean(occ, PROJ_SUM)$reproject(proj_m)
-  sea_100 <- coarsen_mean(sea, PROJ_SUM)$reproject(proj_m)
-  any_mask  <- occ_100$gt(WATER_THRESH)  # 1 = water
-  perm_mask <- sea_100$eq(12)            # 1 = permanent water
-  
-  # ✅ Distance **to water** (not to land)
-  dist_any  <- any_mask$distance(ee$Kernel$euclidean(1))$reproject(proj_m)
-  dist_perm <- perm_mask$distance(ee$Kernel$euclidean(1))$reproject(proj_m)
-  
-  # Proximity-pop bands
-  popbuf_image <- ee$Image$cat(
-    pop_native$updateMask(dist_any$lte(100)) $rename('pop_near_any_100m_count'),
-    pop_native$updateMask(dist_any$lte(500)) $rename('pop_near_any_500m_count'),
-    pop_native$updateMask(dist_perm$lte(100))$rename('pop_near_perm_100m_count'),
-    pop_native$updateMask(dist_perm$lte(500))$rename('pop_near_perm_500m_count')
-  )
-  
-  # --- Reduce over your regions (same as before) ---
-  selectors_sum <- c(
-    'area_km2','water_any_km2','water_perm_km2','shoreline_km','pop_total',
-    'pop_near_any_100m_count','pop_near_any_500m_count',
-    'pop_near_perm_100m_count','pop_near_perm_500m_count'
-  )
-  selectors_mean <- c('t_mean_c','hot_days_ge30','precip_mm','night_lights')
-  
-  sum_fc <- img$addBands(popbuf_image)$select(selectors_sum)$reduceRegions(
-    collection = regions_fc_simpl,
-    reducer    = ee$Reducer$sum(),
-    scale      = BUILD_SUM_SCALE,
-    tileScale  = 16L
-  )
-  
-  mean_fc <- img$select(selectors_mean)$reduceRegions(
-    collection = regions_fc_simpl,
-    reducer    = ee$Reducer$mean(),
-    scale      = BUILD_MEAN_SCALE,
-    tileScale  = 16L
-  )
-  
-  # Join + derived shares (unchanged)
-  join_filter <- ee$Filter$equals(leftField='adm1_code', rightField='adm1_code')
-  joined <- ee$Join$inner()$apply(sum_fc, mean_fc, join_filter)
-  
-  out_fc <- ee$FeatureCollection(
-    joined$map(function(j) {
-      l <- ee$Feature(j$get('primary')); r <- ee$Feature(j$get('secondary'))
-      f <- ee$Feature(NULL, l$toDictionary()$combine(r$toDictionary()))
-      getN <- function(feat, k1, k2) ee$Number(ee$Algorithms$If(
-        feat$propertyNames()$contains(k1), feat$get(k1),
-        ee$Algorithms$If(feat$propertyNames()$contains(k2), feat$get(k2), 0)
-      ))
-      area0 <- getN(f,'area_km2_sum','area_km2')
-      wa0   <- getN(f,'water_any_km2_sum','water_any_km2')
-      wp0   <- getN(f,'water_perm_km2_sum','water_perm_km2')
-      sh0   <- getN(f,'shoreline_km_sum','shoreline_km')
-      pop0  <- getN(f,'pop_total_sum','pop_total')
-      f$setMulti(ee$Dictionary(list(
-        year = as.integer(y),
-        area_km2=area0, water_any_km2=wa0, water_perm_km2=wp0,
-        shoreline_km=sh0, pop_total=pop0,
-        water_any_share      = ee$Algorithms$If(area0$gt(0), wa0$divide(area0), 0),
-        water_perm_share     = ee$Algorithms$If(area0$gt(0), wp0$divide(area0), 0),
-        shoreline_km_per_km2 = ee$Algorithms$If(area0$gt(0), sh0$divide(area0), 0)
-      )))
-    })
-  )
-  
-  out_fc$select(c(
-    'adm0_name','adm1_name','adm1_code','year',
-    'area_km2','water_any_km2','water_any_share',
-    'water_perm_km2','water_perm_share',
-    'shoreline_km','shoreline_km_per_km2',
-    'pop_total',
-    'pop_near_any_100m_count','pop_near_any_500m_count',
-    'pop_near_perm_100m_count','pop_near_perm_500m_count',
-    't_mean_c','hot_days_ge30','precip_mm','night_lights'
-  ))
-}
-
-
-
-# --- Export a year to Drive (returns a Task) ---
-ee_export_year_to_drive <- function(y, folder = drive_folder_name, prefix = "drowning_features_") {
-  fc  <- ee_fc_for_year(y)
-  task <- ee$batch$Export$table$toDrive(
-    collection      = fc,
-    description     = sprintf("drown_%s", y),
-    folder          = folder,
-    fileNamePrefix  = sprintf("%s%d", prefix, as.integer(y)),
-    fileFormat      = "CSV"
-  )
-  task$start()
-  task
-}
-
-# --- Overflow-safe poller (define Python helper via py_run_string) ---
-suppressPackageStartupMessages(library(reticulate))
-reticulate::py_run_string("import ee")
-reticulate::py_run_string("
-def _ee_task_state(t):
-    try:
-        st = ee.data.getTaskStatus(t.id)[0]
-        return {
-            'state': str(st.get('state', 'UNKNOWN')),
-            'description': str(st.get('description', '')),
-            'id': str(st.get('id', ''))
-        }
-    except Exception:
-        return {'state':'UNKNOWN','description':'','id':''}
-")
-.ee_state_fn <- reticulate::py_eval("_ee_task_state")
-
-ee_wait_task_safe <- function(task, poll_sec = 10) {
-  repeat {
-    st <- try(.ee_state_fn(task), silent = TRUE)
-    if (inherits(st, "try-error") || is.null(st)) {
-      cat(format(Sys.time()), "  [poll] status error; continuing…\n")
-      Sys.sleep(poll_sec); next
-    }
-    cat(format(Sys.time()), "  ", st$description, " → ", st$state, "\n", sep = "")
-    if (st$state %in% c("COMPLETED","FAILED","CANCELLED")) return(invisible(st))
-    Sys.sleep(poll_sec)
-  }
-}
-
-# --- Launch exports (batch submissions to be nice to EE queues) ---
-launch_drive_exports <- function(years, batch_size = 6, poll = TRUE, poll_sec = 10) {
-  yrs <- sort(unique(as.integer(years)))
-  tasks_all <- list()
-  for (i in seq(1, length(yrs), by = batch_size)) {
-    chunk <- yrs[i:min(i + batch_size - 1, length(yrs))]
-    message("Submitting years: ", paste(chunk, collapse = ", "))
-    tasks <- lapply(chunk, ee_export_year_to_drive)
-    tasks_all <- c(tasks_all, tasks)
-    if (poll) invisible(lapply(tasks, ee_wait_task_safe, poll_sec = poll_sec))
-  }
-  invisible(tasks_all)
-}
-
-# Kick off:
-tasks <- launch_drive_exports(years, batch_size = 6, poll = TRUE, poll_sec = 12)
-
-# --- List what’s already in the Drive folder ---
-drive_list_exports <- function(folder_dribble = drive_folder_dribble, prefix = "drowning_features_") {
-  fld <- folder_dribble
-  if (nrow(fld) != 1) {
-    message("Drive folder not found (yet).")
-    return(dplyr::tibble())
-  }
-  googledrive::drive_ls(path = fld) |>
-    dplyr::transmute(
-      name, id,
-      size_bytes = suppressWarnings(as.numeric(drive_resource$size)),
-      modified   = as.POSIXct(drive_resource$modifiedTime),
-      year       = readr::parse_integer(stringr::str_extract(name, "\\d{4}"))
-    ) |>
-    dplyr::filter(grepl(paste0('^', prefix, '\\\\d{4}\\\\.csv$'), name))
-}
-
-# --- Optional: download Drive CSVs to local folder ---
-local_export_dir <- "C:/Users/ryan_/Documents/R/india-surface-water/ee_exports"
-dir.create(local_export_dir, recursive = TRUE, showWarnings = FALSE)
-
-download_drive_exports <- function(folder_dribble = drive_folder_dribble, prefix = "drowning_features_") {
-  files <- drive_list_exports(folder_dribble, prefix)
-  if (nrow(files) == 0) return(invisible(NULL))
-  for (i in seq_len(nrow(files))) {
-    nm <- files$name[i]
-    out <- file.path(local_export_dir, nm)
-    if (!file.exists(out)) googledrive::drive_download(file = files$id[i], path = out, overwrite = TRUE)
-  }
-  invisible(TRUE)
-}
-
-# --- Progress helpers (EE + Drive) ---
-suppressPackageStartupMessages(library(reticulate))
-
-# define once
-reticulate::py_run_string("
-import ee
-def _ee_get_small(t):
-    try:
-        st = ee.data.getTaskStatus(t.id)[0]
-        return [ str(st.get('description','')), str(st.get('id','')), str(st.get('state','')), str(st.get('error_message','')) ]
-    except Exception:
-        return ['','','UNKNOWN','']
-")
-.py_get_small <- reticulate::py_eval("_ee_get_small")
-
-ee_tasks_status_all_safe <- function() {
-  lst <- try(ee$batch$Task$list(), silent = TRUE)
-  if (inherits(lst, 'try-error') || is.null(lst)) return(dplyr::tibble())
-  rows <- lapply(lst, function(t) .py_get_small(t))
-  if (!length(rows)) return(dplyr::tibble())
-  M <- do.call(rbind, rows)
-  dplyr::tibble(
-    description = M[,1],
-    id          = M[,2],
-    state       = M[,3],
-    error       = dplyr::na_if(M[,4], "")
-  )
-}
-
-
-ee_progress_summary <- function(target_years, folder_dribble = drive_folder_dribble) {
-  tdf <- ee_tasks_status_all_safe()
-  ddf <- drive_list_exports(folder_dribble)
-  tibble::tibble(
-    metric = c("Target years","Running/Queued in EE","Done in Drive"),
-    values = c(
-      paste(sort(unique(as.integer(target_years))), collapse=", "),
-      paste(sort(unique(readr::parse_integer(stringr::str_extract(tdf$description, "\\\\d{4}"))[tdf$state %in% c("READY","RUNNING")])), collapse=", ") %||% "(none)",
-      paste(sort(unique(ddf$year)), collapse=", ") %||% "(none)"
-    )
-  )
-}
-
-# Example usage to check progress (run anytime):
-# ee_progress_summary(years)
-# drive_list_exports()
-# download_drive_exports()
-
-######################## This just cancels the updated - should still run on Google servers
-
-# Cancel tasks whose description matches a substring (e.g., "drown_2010" or just "drown_")
-reticulate::py_run_string("
-import ee
-def _ee_cancel_like(substr):
-    try:
-        ids = []
-        for st in ee.data.getTaskList():
-            if substr in str(st.get('description','')) and st.get('state') in ('READY','RUNNING'):
-                ids.append(st.get('id'))
-        for tid in ids:
-            ee.data.cancelTask(tid)
-        return ids
-    except Exception:
-        return []
-")
-.ee_cancel_like <- reticulate::py_eval("_ee_cancel_like")
-
-.ee_cancel_like('drown_2015')  # cancel a specific year
-.ee_cancel_like('drown_')      # cancel all drowning exports still READY/RUNNING
-
-##############################################################################
-## Download data
-##############################################################################
-
-suppressPackageStartupMessages({
-  library(googledrive); library(dplyr); library(stringr); library(readr); library(purrr)
-})
-
-local_export_dir <- "C:/Users/ryan_/Documents/R/india-surface-water/ee_exports"
-dir.create(local_export_dir, recursive = TRUE, showWarnings = FALSE)
-
-FOLDER_ID <- "1Gsy4-DN8riER2EhLSYyYgFYLvHAjJHox"
-
-# 1) Very robust lister: use a direct Drive v3 query (no type filter)
-drive_list_exports_force <- function(folder_id = FOLDER_ID) {
-  # Drive v3 query: "'<folder_id>' in parents and trashed = false"
-  files <- googledrive::drive_find(
-    q = sprintf("'%s' in parents and trashed = false", folder_id),
-    n_max = 2000
-  )
-  if (!nrow(files)) return(tibble::tibble())
-  files <- googledrive::drive_reveal(files, "mime_type")
-  
-  files %>%
-    # accept plain csv plus a few server-side variants; match name by regex
-    filter(grepl("^drowning_features_\\d{4}.*\\.csv$", name)) %>%
-    transmute(name, id, mime_type)
-}
-
-# 2) Download everything we see
-download_drive_exports_force <- function(folder_id = FOLDER_ID) {
-  df <- drive_list_exports_force(folder_id)
-  if (!nrow(df)) { message("No matching CSVs found in folder."); return(invisible(NULL)) }
-  message("Found ", nrow(df), " CSV(s). Downloading…")
-  for (i in seq_len(nrow(df))) {
-    out <- file.path(local_export_dir, df$name[i])
-    googledrive::drive_download(file = df$id[i], path = out, overwrite = TRUE)
-  }
-  invisible(TRUE)
-}
-
-# Run it
-drive_list_exports_force() %>% print(n = 50)
-download_drive_exports_force()
-list.files(local_export_dir, "^drowning_features_\\d{4}.*\\.csv$")
-
-
-##################################################################
-## Crosswalk, normalise and join
-######################################################################
-
-library(dplyr); library(stringr); library(purrr); library(readr)
-library(reticulate)
-
-# --- canon from your session ---
-# canon <- function(x){ ... }  # (keep your existing definition)
-
-ee <- import("ee", delay_load = FALSE); ee$Initialize(project = "india-surface-water")
-
-# ---- GAUL L1 (full, unfiltered) ----
-gaul_l1 <- ee$FeatureCollection("FAO/GAUL/2015/level1")$select(
-  c("ADM0_NAME","ADM1_NAME","ADM1_CODE")
-)
-
-gaul1_adm0 <- reticulate::py_to_r(gaul_l1$aggregate_array("ADM0_NAME")$getInfo())
-gaul1_adm1 <- reticulate::py_to_r(gaul_l1$aggregate_array("ADM1_NAME")$getInfo())
-gaul1_code <- reticulate::py_to_r(gaul_l1$aggregate_array("ADM1_CODE")$getInfo())
-
-gaul_l1_df <- tibble(
-  adm0_name  = gaul1_adm0,
-  adm1_name  = gaul1_adm1,
-  ADM1_CODE  = as.character(gaul1_code)
-) %>%
-  mutate(
-    key_norm       = paste0(canon(adm0_name), "|", canon(adm1_name)),
-    key_adm1_only  = canon(adm1_name)
-  ) %>%
-  distinct()
-
-# Only keep L1 names that are globally unique to avoid collisions
-gaul_l1_unique <- gaul_l1_df %>%
-  count(key_adm1_only, name = "n") %>%
-  filter(n == 1L) %>%
-  select(key_adm1_only) %>%
-  left_join(gaul_l1_df, by = "key_adm1_only") %>%
-  select(ADM1_CODE, adm0_name, adm1_name, key_adm1_only)
-
-# ---- GAUL L2 (for rescue by parent ADM1) ----
-gaul_l2 <- ee$FeatureCollection("FAO/GAUL/2015/level2")$select(
-  c("ADM0_NAME","ADM1_NAME","ADM1_CODE","ADM2_NAME","ADM2_CODE")
-)
-
-l2_adm0 <- reticulate::py_to_r(gaul_l2$aggregate_array("ADM0_NAME")$getInfo())
-l2_adm1 <- reticulate::py_to_r(gaul_l2$aggregate_array("ADM1_NAME")$getInfo())
-l2_adm2 <- reticulate::py_to_r(gaul_l2$aggregate_array("ADM2_NAME")$getInfo())
-l2_a1c  <- reticulate::py_to_r(gaul_l2$aggregate_array("ADM1_CODE")$getInfo())
-
-gaul_l2_df <- tibble(
-  adm0 = l2_adm0,
-  adm1 = l2_adm1,
-  adm2 = l2_adm2,
-  ADM1_CODE = as.character(l2_a1c)
-) %>%
-  mutate(key_adm2_only = canon(adm2)) %>%
-  distinct()
-
-gaul_l2_unique <- gaul_l2_df %>%
-  count(key_adm2_only, name = "n") %>%
-  filter(n == 1L) %>%
-  select(key_adm2_only) %>%
-  left_join(gaul_l2_df, by = "key_adm2_only") %>%
-  select(ADM1_CODE, adm0, adm1, adm2, key_adm2_only)
-
-# ---- Optional synonym/alias patch list (fix a few stubborn names) ----
-syn_patch <- tribble(
-  ~adm1_name_gbd,                  ~adm1_name_gaul,            ~adm0_hint,
-  "Provincia autonoma di Bolzano", "Bolzano-Bozen",            "Italy",
-  "Azad Jammu & Kashmir",          "Azad Jammu and Kashmir",   "Pakistan"
-  # add lines here if anything else refuses to match
-) %>%
-  mutate(
-    key_gbd  = canon(adm1_name_gbd),
-    key_gaul = canon(adm1_name_gaul)
-  ) %>%
-  left_join(gaul_l1_df %>%
-              mutate(key_gaul = canon(adm1_name)) %>%
-              select(ADM1_CODE, adm0_name, adm1_name, key_gaul),
-            by = "key_gaul") %>%
-  filter(!is.na(ADM1_CODE)) %>%
-  transmute(adm1_name = adm1_name_gbd,
-            adm1_code = ADM1_CODE,
-            adm0_name = adm0_name)
-
-# ---- Build GBD slice again (as before) ----
-gbd_sub <- gbd_data %>%
-  filter(
-    measure == "Deaths",
-    cause   == "Drowning",
-    sex     == "Both",
-    age     == "Age-standardized",
-    metric  == "Rate"
-  ) %>%
-  transmute(
-    adm0_name    = NA_character_,   # filled by crosswalk when available
-    adm1_name    = location,
-    year         = as.integer(year),
-    rate_per100k = as.numeric(val)
-  )
-
-# ---- Crosswalk GBD → GAUL ADM1 code (priority: synonyms → L1 unique → L2 unique) ----
-# 1) direct synonyms
-cw_syn <- gbd_sub %>%
-  distinct(adm1_name) %>%
-  left_join(syn_patch, by = "adm1_name") %>%
-  filter(!is.na(adm1_code)) %>%
-  select(adm1_name, adm1_code, adm0_name)
-
-# 2) GAUL L1 unique by ADM1 name only  (NO column clashes)
-cw_l1 <- gbd_sub %>%
-  distinct(adm1_name) %>%
-  mutate(key_adm1_only = canon(adm1_name)) %>%
-  left_join(
-    gaul_l1_unique %>%
-      select(key_adm1_only, ADM1_CODE, adm0_name),   # <-- only these 3
-    by = "key_adm1_only"
-  ) %>%
-  transmute(
-    adm1_name,                                        # from the left (GBD)
-    adm1_code = as.character(ADM1_CODE),
-    adm0_name                                         # from GAUL
-  ) %>%
-  filter(!is.na(adm1_code))
-
-# 3) GAUL L2 rescue (match GBD name to ADM2 → parent ADM1)  (NO clashes)
-cw_l2 <- gbd_sub %>%
-  distinct(adm1_name) %>%
-  mutate(key_adm2_only = canon(adm1_name)) %>%
-  left_join(
-    gaul_l2_unique %>%
-      select(key_adm2_only, ADM1_CODE, adm0),         # <-- only these 3
-    by = "key_adm2_only"
-  ) %>%
-  transmute(
-    adm1_name,                                        # from the left (GBD)
-    adm1_code = as.character(ADM1_CODE),
-    adm0_name = adm0                                  # GAUL L2 row’s country
-  ) %>%
-  filter(!is.na(adm1_code))
-
-
-# Stack with priority (keep first hit per name)
-gbd_matched <- bind_rows(
-  cw_syn %>% mutate(source="syn"),
-  anti_join(cw_l1, cw_syn, by="adm1_name") %>% mutate(source="l1"),
-  anti_join(cw_l2, bind_rows(cw_syn, cw_l1), by="adm1_name") %>% mutate(source="l2")
-) %>%
-  distinct(adm1_name, .keep_all = TRUE)
-
-message("GBD names matched: ", nrow(gbd_matched), " / ", n_distinct(gbd_sub$adm1_name))
-
-# Who is still unmatched?
-gbd_unmatched <- gbd_sub %>%
-  distinct(adm1_name) %>%
-  anti_join(gbd_matched, by = "adm1_name")
-
-message("Still unmatched: ", nrow(gbd_unmatched))
-if (nrow(gbd_unmatched)) print(head(gbd_unmatched$adm1_name, 40))
-
-# All files now present locally
-csv_files <- list.files(
-  "C:/Users/ryan_/Documents/R/india-surface-water/ee_exports",
-  pattern = "^drowning_features_\\d{4}\\.csv$",
-  full.names = TRUE
-)
-stopifnot(length(csv_files) > 0)
-
-# --- Normalizer that understands the new bands ---
-normalize_feature_cols <- function(df) {
-  # Map EE reducer-suffixed names → canonical
-  map_to <- c(
-    "area_km2_sum"       = "area_km2",
-    "water_any_km2_sum"  = "water_any_km2",
-    "water_perm_km2_sum" = "water_perm_km2",
-    "shoreline_km_sum"   = "shoreline_km",
-    "pop_total_sum"      = "pop_total",
-    "t_mean_c_mean"      = "t_mean_c",
-    "hot_days_ge30_mean" = "hot_days_ge30",
-    "precip_mm_mean"     = "precip_mm",
-    "night_lights_mean"  = "night_lights",
-    
-    # NEW near-water population counts (arrive as *_sum from reduceRegions)
-    "pop_near_any_100m_count_sum"  = "pop_near_any_100m_count",
-    "pop_near_any_500m_count_sum"  = "pop_near_any_500m_count",
-    "pop_near_perm_100m_count_sum" = "pop_near_perm_100m_count",
-    "pop_near_perm_500m_count_sum" = "pop_near_perm_500m_count"
-  )
-  hit <- intersect(names(map_to), names(df))
-  if (length(hit)) names(df)[match(hit, names(df))] <- unname(map_to[hit])
-  
-  # Keep a canonical column order (now includes the new counts + shares)
-  canon <- c(
-    "adm0_name","adm1_name","adm1_code","year",
-    "area_km2","water_any_km2","water_any_share",
-    "water_perm_km2","water_perm_share",
-    "shoreline_km","shoreline_km_per_km2",
-    "pop_total",
-    "pop_near_any_100m_count","pop_near_any_500m_count",
-    "pop_near_perm_100m_count","pop_near_perm_500m_count",
-    "t_mean_c","hot_days_ge30","precip_mm","night_lights",
-    # derived shares we’ll fill below
-    "pop_near_any_100m_share","pop_near_any_500m_share",
-    "pop_near_perm_100m_share","pop_near_perm_500m_share"
-  )
-  
-  # Add any missing columns as NA, then subset/order
-  for (c in setdiff(canon, names(df))) df[[c]] <- NA
-  df <- df[, canon, drop = FALSE]
-  
-  # Types
-  df <- df %>%
-    dplyr::mutate(
-      adm1_code = as.character(adm1_code),
-      year      = as.integer(year)
-    )
-  
-  # Robust share denominators
-  pop_denom <- ifelse(is.finite(df$pop_total) & df$pop_total > 0, df$pop_total, NA_real_)
-  
-  # Fill the derived shares (clipped to [0,1])
-  clip01 <- function(x) pmin(1, pmax(0, x))
-  df$pop_near_any_100m_share  <- clip01(df$pop_near_any_100m_count  / pop_denom)
-  df$pop_near_any_500m_share  <- clip01(df$pop_near_any_500m_count  / pop_denom)
-  df$pop_near_perm_100m_share <- clip01(df$pop_near_perm_100m_count / pop_denom)
-  df$pop_near_perm_500m_share <- clip01(df$pop_near_perm_500m_count / pop_denom)
-  
-  df
-}
-
-
-# --- Read + normalize all CSVs ---
-feat_df_raw <- csv_files |>
-  purrr::map(~ readr::read_csv(.x, show_col_types = FALSE)) |>
-  purrr::map(normalize_feature_cols) |>
-  dplyr::bind_rows()
-
-# --- Engineer the NEW near-water shares (and keep the raw counts too) ---
-feat_df <- feat_df_raw |>
-  dplyr::mutate(
-    # robust denominators
-    pop_denom = dplyr::if_else(is.finite(pop_total) & pop_total > 0, pop_total, NA_real_),
-    
-    pop_near_any_100m_share  = pmin(1, pmax(0, pop_near_any_100m_count  / pop_denom)),
-    pop_near_any_500m_share  = pmin(1, pmax(0, pop_near_any_500m_count  / pop_denom)),
-    pop_near_perm_100m_share = pmin(1, pmax(0, pop_near_perm_100m_count / pop_denom)),
-    pop_near_perm_500m_share = pmin(1, pmax(0, pop_near_perm_500m_count / pop_denom))
-  ) |>
-  dplyr::select(-pop_denom)
-
-# Quick sanity checks
-message("Rows: ", nrow(feat_df), "  years: ", dplyr::n_distinct(feat_df$year))
-print(colSums(is.na(feat_df[, c(
-  "pop_near_any_100m_count","pop_near_any_500m_count",
-  "pop_near_perm_100m_count","pop_near_perm_500m_count",
-  "pop_near_any_100m_share","pop_near_any_500m_share",
-  "pop_near_perm_100m_share","pop_near_perm_500m_share"
-)])))
-
-feat_df <- csv_files |>
-  purrr::map(~ readr::read_csv(.x, show_col_types = FALSE)) |>
-  purrr::map(normalize_feature_cols) |>
-  dplyr::bind_rows()
-
-colSums(is.na(feat_df[, c(
-  "pop_near_any_100m_count","pop_near_any_500m_count",
-  "pop_near_perm_100m_count","pop_near_perm_500m_count",
-  "pop_near_any_100m_share","pop_near_any_500m_share",
-  "pop_near_perm_100m_share","pop_near_perm_500m_share"
-)]))
-
-
-
-#############################################################################
-## Join to GBD and model
-#############################################################################
-
-# Attach ADM1 codes to all GBD rows via the new crosswalk
-gbd_join <- gbd_sub %>%
-  left_join(gbd_matched %>% select(adm1_name, adm1_code, adm0_name), by = "adm1_name") %>%
-  filter(!is.na(adm1_code)) %>%
-  mutate(adm1_code = as.character(adm1_code))
-
-# Join to EE features on (adm1_code, year)
-dat <- gbd_join %>%
-  inner_join(feat_df, by = c("adm1_code","year"))
-
-cat("Joined rows:", nrow(dat), "\n")
-cat("# ADM1:", dplyr::n_distinct(dat$adm1_code),
-    "  # years:", dplyr::n_distinct(dat$year), "\n")
-
-# Response
-dat <- dat %>%
-  mutate(y = log(pmax(rate_per100k, 0) + 1e-6))
-
-#########################################################################
-## Modelling
-########################################################################
-
-library(glmnet)
-
-# Build feature frame (any + permanence ratio + near-water shares)
-F2 <- dat %>%
-  dplyr::mutate(
-    water_perm_ratio = water_perm_share / pmax(water_any_share, 1e-9),
-    log_pop          = log(pmax(pop_total, 1))
-  ) %>%
-  dplyr::transmute(
-    water_any_share, water_perm_ratio,
-    pop_near_any_100m_share, pop_near_any_500m_share,
-    shoreline_km_per_km2, t_mean_c, hot_days_ge30, precip_mm, night_lights, log_pop
-  )
-
-# Median-impute numerics (simple & robust)
-F2[] <- lapply(F2, function(v){
-  v[!is.finite(v)] <- NA_real_
-  m <- suppressWarnings(median(v, na.rm = TRUE)); if (!is.finite(m)) m <- 0
-  v[is.na(v)] <- m
-  v
-})
-
-y  <- dat$y
-X2 <- as.matrix(F2)
-
-set.seed(42)
-cv2 <- cv.glmnet(X2, y, alpha = 0.5, family = "gaussian", standardize = TRUE)
-cat("RMSE(log rate) with near-water:", sqrt(min(cv2$cvm)), "\n")
-as.matrix(coef(cv2, s = "lambda.min"))
-
-
-###########################################################################
-
-feat_base <- dat %>%
-  dplyr::mutate(
-    water_perm_ratio = water_perm_share / pmax(water_any_share, 1e-9),
-    log_pop          = log(pmax(pop_total, 1))
-  ) %>%
-  dplyr::transmute(
-    water_any_share, water_perm_ratio,
-    pop_near_any_100m_share, pop_near_any_500m_share,
-    shoreline_km_per_km2, t_mean_c, hot_days_ge30, precip_mm, night_lights, log_pop,
-    country = adm0_name, year = factor(year)
-  ) %>%
-  {   # median-impute numerics
-    df <- .
-    df[] <- lapply(df, function(v){
-      if (is.numeric(v)) {
-        v[!is.finite(v)] <- NA_real_
-        m <- suppressWarnings(median(v, na.rm = TRUE)); if (!is.finite(m)) m <- 0
-        v[is.na(v)] <- m
-      }
-      v
-    })
-    df
-  }
-
-X_fe <- model.matrix(
-  ~ water_any_share + water_perm_ratio +
-    pop_near_any_100m_share + pop_near_any_500m_share +
-    shoreline_km_per_km2 + t_mean_c + hot_days_ge30 + precip_mm + night_lights + log_pop +
-    country + year - 1,
-  data = feat_base
-)
-
-y <- dat$y
-is_dummy <- grepl("^(country|year)", colnames(X_fe))
-pf <- ifelse(is_dummy, 0, 1)
-
-set.seed(1)
-gid     <- as.integer(as.factor(feat_base$country))
-foldmap <- sample.int(5, length(unique(gid)), replace = TRUE)
-foldid  <- foldmap[gid]
-
-set.seed(42)
-cv_fe <- cv.glmnet(X_fe, y, alpha = 0.5, family = "gaussian",
-                   standardize = TRUE, foldid = foldid, penalty.factor = pf)
-cat("Blocked-CV RMSE with FE + near-water:", sqrt(min(cv_fe$cvm)), "\n")
-
-#########################################################################
-
-library(splines)
-
-# ----------------------------------------------------
-# 2) Pre-fit spline *specs* (robust) using feat_base
-# ----------------------------------------------------
-mk_spline_spec <- function(x, df = 3, min_unique = 6) {
-  xf <- x[is.finite(x)]
-  # too few distinct values? -> linear fallback (no spline)
-  if (length(unique(xf)) < min_unique) {
-    return(list(type = "linear"))
-  }
-  basis <- ns(xf, df = df)
-  list(
-    type = "spline",
-    df   = df,
-    knots = attr(basis, "knots"),
-    Boundary.knots = attr(basis, "Boundary.knots"),
-    intercept = isTRUE(attr(basis, "intercept"))
-  )
-}
-
-apply_spec <- function(x, spec) {
-  if (identical(spec$type, "linear")) {
-    # return 1-column matrix for a linear term
-    return(matrix(x, ncol = 1))
-  }
-  ns(x,
-     df = spec$df,
-     knots = spec$knots,
-     Boundary.knots = spec$Boundary.knots,
-     intercept = spec$intercept)
-}
-
-# Build specs from *feat_base* (these columns exist)
-S_any   <- mk_spline_spec(feat_base$water_any_share,   df = 3)
-S_ratio <- mk_spline_spec(feat_base$water_perm_ratio,  df = 3)
-S_t     <- mk_spline_spec(feat_base$t_mean_c,          df = 3)
-S_nl    <- mk_spline_spec(feat_base$night_lights,      df = 3)
-
-# -----------------------------------------------
-# 3) Build the portable design matrix and fit EN
-# -----------------------------------------------
-X_portable <- cbind(
-  apply_spec(feat_base$water_any_share,   S_any),
-  apply_spec(feat_base$water_perm_ratio,  S_ratio),
-  apply_spec(feat_base$t_mean_c,          S_t),
-  apply_spec(feat_base$night_lights,      S_nl),
-  pop_near_any_100m_share = feat_base$pop_near_any_100m_share,
-  pop_near_any_500m_share = feat_base$pop_near_any_500m_share,
-  precip_mm               = feat_base$precip_mm,
-  hot_days_ge30           = feat_base$hot_days_ge30,
-  log_pop                 = feat_base$log_pop,
-  shoreline_km_per_km2    = feat_base$shoreline_km_per_km2
-)
-
-set.seed(42)
-cv_port <- cv.glmnet(X_portable, y, alpha = 0.5, family = "gaussian", standardize = TRUE)
-cat("Portable RMSE (lambda.min):", sqrt(min(cv_port$cvm)), "\n")
-
-# ---------------------------------------------------------
-# 4) PDPs (SAFE): reuse saved specs; linear fallback ok
-# ---------------------------------------------------------
-num_med <- function(v) median(v[is.finite(v)], na.rm = TRUE)
-
-pdp_curve <- function(xvar, grid = NULL) {
-  stopifnot(xvar %in% c("water_any_share","water_perm_ratio","t_mean_c",
-                        "night_lights","pop_near_any_100m_share","pop_near_any_500m_share"))
-  fb <- feat_base
-  
-  # default grid
-  v <- fb[[xvar]]
-  if (is.null(grid)) {
-    grid <- seq(quantile(v, 0.05, na.rm = TRUE),
-                quantile(v, 0.95, na.rm = TRUE), length.out = 50)
-  }
-  
-  # medians
-  med <- lapply(fb, num_med)
-  build_row <- function(xval) {
-    anyB   <- apply_spec(if (xvar=="water_any_share")   xval else med$water_any_share,   S_any)
-    ratioB <- apply_spec(if (xvar=="water_perm_ratio")  xval else med$water_perm_ratio,  S_ratio)
-    tB     <- apply_spec(if (xvar=="t_mean_c")          xval else med$t_mean_c,          S_t)
-    nlB    <- apply_spec(if (xvar=="night_lights")      xval else med$night_lights,      S_nl)
-    
-    p100   <- if (xvar=="pop_near_any_100m_share") xval else med$pop_near_any_100m_share
-    p500   <- if (xvar=="pop_near_any_500m_share") xval else med$pop_near_any_500m_share
-    
-    cbind(anyB, ratioB, tB, nlB,
-          pop_near_any_100m_share = p100,
-          pop_near_any_500m_share = p500,
-          precip_mm               = med$precip_mm,
-          hot_days_ge30           = med$hot_days_ge30,
-          log_pop                 = med$log_pop,
-          shoreline_km_per_km2    = med$shoreline_km_per_km2)
-  }
-  
-  Xg <- do.call(rbind, lapply(grid, build_row))
-  yhat <- as.numeric(predict(cv_port, newx = Xg, s = "lambda.min"))
-  tibble(x = grid, yhat = yhat)
-}
-
-# Example PDPs
-p_any   <- pdp_curve("water_any_share")
-p_ratio <- pdp_curve("water_perm_ratio")
-p_p100  <- pdp_curve("pop_near_any_100m_share")
-p_p500  <- pdp_curve("pop_near_any_500m_share")
-
-#########################################################################
-
-summary(feat_df$pop_near_any_100m_share)
-summary(feat_df$pop_near_any_500m_share)
-
-cor(dat$water_any_share, dat$pop_near_any_100m_share, use="complete.obs")
-cor(dat$pop_near_any_100m_share, dat$pop_near_any_500m_share, use="complete.obs")
-
-
-############################
-### UNTESTED#####
-####################################
-
-## Low collinearity alternative
-
-library(dplyr); library(glmnet)
-
-dat2 <- gbd_sub %>%
-  left_join(gbd_matched %>% select(adm1_name, adm1_code, adm0_name), by="adm1_name") %>%
-  filter(!is.na(adm1_code)) %>%
-  mutate(adm1_code = as.character(adm1_code)) %>%
-  inner_join(feat_df, by = c("adm1_code","year")) %>%
-  mutate(
-    y = log(pmax(rate_per100k, 0) + 1e-6),
-    water_perm_ratio = water_perm_share / pmax(water_any_share, 1e-9),
-    log_pop = log(pmax(pop_total, 1))
-  )
-
-# Choose a single near-water exposure
-nr_cor <- with(dat2, cor(pop_near_any_100m_share, pop_near_any_500m_share, use="complete.obs"))
-use_100m <- is.na(nr_cor) || nr_cor > 0.98
-
-feat_keep <- c("water_any_share","water_perm_ratio",
-               if (use_100m) "pop_near_any_100m_share" else "pop_near_any_500m_share",
-               "shoreline_km_per_km2","t_mean_c","hot_days_ge30","precip_mm","night_lights","log_pop")
-
-F <- dat2 %>% transmute(across(all_of(feat_keep), as.numeric))
-# median-impute
-F[] <- lapply(F, function(v){ v[!is.finite(v)] <- NA_real_; m <- suppressWarnings(median(v, na.rm=TRUE)); if(!is.finite(m)) m <- 0; v[is.na(v)] <- m; v })
-X <- as.matrix(F); y <- dat2$y
-
-set.seed(42)
-cv_main <- cv.glmnet(X, y, alpha = 0.8, family = "gaussian", standardize = TRUE)  # L1-heavier to fight collinearity
-cat("Random-CV RMSE:", sqrt(min(cv_main$cvm)), "\n")
-print(as.matrix(coef(cv_main, s = "lambda.min")))
-
-#########################################################################
-## Country blocked CV
-#########################################################################
-
-# country-blocked folds
-set.seed(1)
-cid      <- as.integer(as.factor(dat2$adm0_name))
-fold_map <- sample.int(5, length(unique(cid)), replace = TRUE)
-foldid   <- fold_map[cid]
-
-set.seed(42)
-cv_blk <- cv.glmnet(X, y, alpha = 0.8, family = "gaussian", standardize = TRUE, foldid = foldid)
-cat("Country-blocked RMSE:", sqrt(min(cv_blk$cvm)), "\n")
-
-# OOF predictions at lambda.min
-# cv.glmnet gives mean cv curve; to get OOF per-row, refit per fold:
-get_oof <- function(X, y, foldid, alpha = 0.8) {
-  lam <- cv_blk$lambda.min
-  yhat <- rep(NA_real_, nrow(X))
-  for (k in sort(unique(foldid))) {
-    idx_te <- which(foldid == k); idx_tr <- which(foldid != k)
-    fit_k <- glmnet(X[idx_tr, , drop=FALSE], y[idx_tr], alpha = alpha, family = "gaussian", standardize = TRUE, lambda = lam)
-    yhat[idx_te] <- as.numeric(predict(fit_k, newx = X[idx_te, , drop=FALSE], s = lam))
-  }
-  yhat
-}
-yhat_oof <- get_oof(X, y, foldid, alpha = 0.8)
-
-# per-country RMSE, n
-by_cty <- tibble(country = dat2$adm0_name, y, yhat = yhat_oof) %>%
-  group_by(country) %>%
-  summarise(n = n(), rmse = sqrt(mean((y - yhat)^2, na.rm = TRUE)), .groups = "drop") %>%
-  arrange(desc(rmse))
-
-cat("Worst 15 countries (OOF RMSE):\n"); print(head(by_cty, 15))
-cat("Best 15 countries (OOF RMSE):\n");  print(tail(by_cty, 15))
-
-#########################################################################
-## Colliearity diagnostics
-#########################################################################
-
-# simple correlations
-C <- cor(F, use = "pairwise.complete.obs")
-print(round(C, 2))
-
-# crude VIF-like check using lm on standardized features
-Fs <- as.data.frame(scale(F))
-vif_like <- function(D) {
-  sapply(names(D), function(j) {
-    mj <- lm(D[[j]] ~ . , data = D[, setdiff(names(D), j), drop=FALSE])
-    1 / (1 - summary(mj)$r.squared + 1e-9)
-  })
-}
-print(sort(vif_like(Fs)), digits = 3)
-
-#########################################################################
-## Predict
-#########################################################################
-#########################################################################
-## Predict
-#########################################################################
-#########################################################################
-## Predict
-#########################################################################
-
-suppressPackageStartupMessages({
-  library(dplyr); library(glmnet); library(splines); library(tidyr); library(tibble)
-})
-
-## =========================
-## 0) Preliminaries
-## =========================
-
-# Choose one proximity feature to avoid perfect collinearity
-dat <- dat %>%
-  mutate(
-    water_perm_ratio = water_perm_share / pmax(water_any_share, 1e-9),
-    log_pop          = log(pmax(pop_total, 1)),
-    prox_100m        = pop_near_any_100m_share   # <- keep 100m only
-  )
-
-# Minimal feature set for a robust portable model
-portable_vars <- c("water_any_share","water_perm_ratio",
-                   "t_mean_c","night_lights","precip_mm","hot_days_ge30",
-                   "log_pop","prox_100m")
-
-# Median-impute numerics
-median_impute <- function(df){
-  df[] <- lapply(df, function(v){
-    if (is.numeric(v)) {
-      v[!is.finite(v)] <- NA_real_
-      m <- suppressWarnings(median(v, na.rm = TRUE)); if(!is.finite(m)) m <- 0
-      v[is.na(v)] <- m
-    }
-    v
-  })
-  df
-}
-
-## =========================
-## 1) Train "portable" model
-## =========================
-
-feat_base <- dat %>%
-  select(adm0_name, adm1_name, adm1_code, year, all_of(portable_vars)) %>%
-  median_impute()
-
-# Spline specs (saved so you can project new data safely)
-mk_spec <- function(x, df=3, min_unique=6){
-  xf <- x[is.finite(x)]
-  if (length(unique(xf)) < min_unique) return(list(type="linear"))
-  b <- ns(xf, df=df)
-  list(type="spline", df=df,
-       knots=attr(b,"knots"),
-       Boundary.knots=attr(b,"Boundary.knots"),
-       intercept=isTRUE(attr(b,"intercept")))
-}
-apply_spec <- function(x, spec){
-  if (identical(spec$type,"linear")) return(matrix(x, ncol=1))
-  ns(x, df=spec$df, knots=spec$knots,
-     Boundary.knots=spec$Boundary.knots,
-     intercept=spec$intercept)
-}
-
-S_any   <- mk_spec(feat_base$water_any_share,  df=3)
-S_ratio <- mk_spec(feat_base$water_perm_ratio, df=3)
-S_t     <- mk_spec(feat_base$t_mean_c,         df=3)
-S_nl    <- mk_spec(feat_base$night_lights,     df=3)
-
-X_portable <- cbind(
-  apply_spec(feat_base$water_any_share,  S_any),
-  apply_spec(feat_base$water_perm_ratio, S_ratio),
-  apply_spec(feat_base$t_mean_c,         S_t),
-  apply_spec(feat_base$night_lights,     S_nl),
-  precip_mm     = feat_base$precip_mm,
-  hot_days_ge30 = feat_base$hot_days_ge30,
-  log_pop       = feat_base$log_pop,
-  prox_100m     = feat_base$prox_100m
-)
-y <- dat$y
-
-set.seed(42)
-cv_port <- cv.glmnet(X_portable, y, alpha=.5, family="gaussian", standardize=TRUE)
-sigma_hat <- sqrt(min(cv_port$cvm))  # CV RMSE on log scale
-
-portable_bundle <- list(
-  cv=cv_port, sigma=sigma_hat,
-  specs=list(S_any=S_any, S_ratio=S_ratio, S_t=S_t, S_nl=S_nl),
-  vars=portable_vars
-)
-
-############################################################################
-## Country blocked CV (who fits poorly)
-############################################################################
-# Build FE design with country & year dummies (unpenalized)
-X_fe <- model.matrix(
-  ~ apply_spec(feat_base$water_any_share,  S_any) +
-    apply_spec(feat_base$water_perm_ratio, S_ratio) +
-    apply_spec(feat_base$t_mean_c,         S_t) +
-    apply_spec(feat_base$night_lights,     S_nl) +
-    precip_mm + hot_days_ge30 + log_pop + prox_100m +
-    factor(adm0_name) + factor(year) - 1
-)
-
-is_dummy <- grepl("^factor\\(adm0_name\\)|^factor\\(year\\)", colnames(X_fe))
-pf <- ifelse(is_dummy, 0, 1)
-
-# country-blocked folds
-set.seed(1)
-gid <- as.integer(as.factor(dat$adm0_name))
-foldmap <- sample.int(5, length(unique(gid)), replace=TRUE)
-foldid  <- foldmap[gid]
-
-set.seed(42)
-cv_fe <- cv.glmnet(X_fe, y, alpha=.5, family="gaussian",
-                   standardize=TRUE, foldid=foldid, penalty.factor=pf)
-rmse_blk <- sqrt(min(cv_fe$cvm))
-
-cat("Blocked-CV RMSE with FE:", rmse_blk, "\n")
-
-# Per-country RMSE using portable model predictions (harder, more honest)
-pred_port <- as.numeric(predict(cv_port, newx = X_portable, s="lambda.min"))
-resid     <- y - pred_port
-by_country <- tibble(country=dat$adm0_name, resid=resid) %>%
-  group_by(country) %>%
-  summarise(n=n(), rmse=sqrt(mean(resid^2)), .groups="drop") %>%
-  arrange(desc(rmse))
-print(head(by_country, 20))
-
-
-
-############################################################################
-## Exosure inedx (over/under performance)
-############################################################################
-# Build exposure-only linear predictor from the *portable* model
-# Keep columns that correspond to water_any_share, water_perm_ratio, prox_100m
-keep_cols <- grepl("apply_spec\\(feat_base\\$water_any_share|apply_spec\\(feat_base\\$water_perm_ratio|prox_100m", colnames(X_portable))
-beta <- as.numeric(coef(cv_port, s="lambda.min"))  # includes intercept
-beta0 <- beta[1]; b <- beta[-1]
-
-expo_lp <- beta0 + drop(X_portable[, keep_cols, drop=FALSE] %*% b[keep_cols])
-
-# Country-level residual vs exposure
-country_perf <- tibble(
-  country = dat$adm0_name,
-  y = y,
-  expo_lp = expo_lp
-) %>%
-  group_by(country) %>%
-  summarise(
-    mean_obs  = mean(y),
-    mean_expo = mean(expo_lp),
-    residual  = mean(y - expo_lp),
-    .groups="drop"
-  ) %>%
-  arrange(residual)  # most negative = better-than-expected given exposure
-print(country_perf, n=Inf)
-
-
-############################################################################
-## Per country calibration (GBD data)
-############################################################################
-# Portable predictions on the training data
-yhat_port <- pred_port
-
-# Country-specific intercept shift: delta_c = mean(y_obs - yhat) in that country
-raw_shift <- tibble(country=dat$adm0_name, err=y - yhat_port) %>%
-  group_by(country) %>% summarise(n=n(), delta=mean(err), .groups="drop")
-
-# Shrinkage toward 0 (global): w = n/(n+k)
-k <- 50  # tune; larger k -> more shrinkage
-raw_shift <- raw_shift %>%
-  mutate(weight = n/(n + k),
-         delta_shrunk = weight * delta)
-
-country_shift <- raw_shift %>% select(country, delta_shrunk)
-
-# Convenience function for calibration
-calibrate_country <- function(country_vec, yhat_vec, shift_tbl){
-  adj <- shift_tbl$delta_shrunk[match(country_vec, shift_tbl$country)]
-  adj[is.na(adj)] <- 0
-  yhat_vec + adj
-}
-
-# Example: calibrated preds on training set
-yhat_calib <- calibrate_country(dat$adm0_name, yhat_port, country_shift)
-cat("Portable RMSE:", sqrt(mean((y - yhat_port)^2)),
-    " | Calibrated RMSE:", sqrt(mean((y - yhat_calib)^2)), "\n")
-
-
-
-############################################################################
-## Predict on new EE CSVs (with proximity + optional calibration)
-############################################################################
-
-# Normalizer for new EE CSVs (your earlier helper, extended to add prox_100m)
-normalize_feature_cols <- function(df) {
-  # rename reducer suffixes if present
-  map_to <- c(
-    "area_km2_sum"       = "area_km2",
-    "water_any_km2_sum"  = "water_any_km2",
-    "water_perm_km2_sum" = "water_perm_km2",
-    "shoreline_km_sum"   = "shoreline_km",
-    "pop_total_sum"      = "pop_total",
-    "t_mean_c_mean"      = "t_mean_c",
-    "hot_days_ge30_mean" = "hot_days_ge30",
-    "precip_mm_mean"     = "precip_mm",
-    "night_lights_mean"  = "night_lights"
-  )
-  hit <- intersect(names(map_to), names(df))
-  if (length(hit)) names(df)[match(hit, names(df))] <- unname(map_to[hit])
-  
-  canon <- c("adm0_name","adm1_name","adm1_code","year",
-             "area_km2","water_any_km2","water_any_share",
-             "water_perm_km2","water_perm_share",
-             "shoreline_km","shoreline_km_per_km2",
-             "pop_total","t_mean_c","hot_days_ge30","precip_mm","night_lights",
-             # proximity counts (we recompute shares here)
-             "pop_near_any_100m_count","pop_near_perm_100m_count"
-  )
-  for (c in setdiff(canon, names(df))) df[[c]] <- NA
-  df$adm1_code <- as.character(df$adm1_code); df$year <- as.integer(df$year)
-  
-  # recompute proximity share from counts/pop
-  df <- df %>%
-    mutate(
-      pop_denom   = ifelse(is.finite(pop_total) & pop_total > 0, pop_total, NA_real_),
-      prox_100m   = pmin(1, pmax(0, pop_near_any_100m_count / pop_denom))
-    ) %>%
-    select(-pop_denom)
-  
-  df
-}
-
-build_portable_matrix <- function(df, bundle){
-  df <- df %>%
-    mutate(
-      water_perm_ratio = water_perm_share / pmax(water_any_share, 1e-9),
-      log_pop          = log(pmax(pop_total, 1))
-    )
-  df <- median_impute(df)
-  
-  with(bundle$specs, {
-    cbind(
-      apply_spec(df$water_any_share,   S_any),
-      apply_spec(df$water_perm_ratio,  S_ratio),
-      apply_spec(df$t_mean_c,          S_t),
-      apply_spec(df$night_lights,      S_nl),
-      precip_mm     = df$precip_mm,
-      hot_days_ge30 = df$hot_days_ge30,
-      log_pop       = df$log_pop,
-      prox_100m     = df$prox_100m
-    )
-  })
-}
-
-predict_from_ee <- function(csv_paths, bundle, lambda=c("lambda.min","lambda.1se"),
-                            calib_shift_tbl=NULL, country_filter=NULL, region_filter=NULL,
-                            ci=0.90){
-  lambda <- match.arg(lambda)
-  feat_df <- csv_paths %>%
-    lapply(\(p) readr::read_csv(p, show_col_types=FALSE)) %>%
-    lapply(normalize_feature_cols) %>%
-    bind_rows()
-  
-  if (!is.null(country_filter)) feat_df <- feat_df %>% filter(adm0_name %in% country_filter)
-  if (!is.null(region_filter))  feat_df <- feat_df %>% filter(adm1_name %in% region_filter | adm1_code %in% region_filter)
-  if (!nrow(feat_df)) return(tibble())
-  
-  Xnew  <- build_portable_matrix(feat_df, bundle)
-  yhat  <- as.numeric(predict(bundle$cv, newx=Xnew, s=lambda))
-  
-  # optional per-country calibration
-  if (!is.null(calib_shift_tbl) && nrow(calib_shift_tbl)) {
-    yhat <- calibrate_country(feat_df$adm0_name, yhat, calib_shift_tbl)
-  }
-  
-  z  <- qnorm((1+ci)/2)
-  lo <- yhat - z*bundle$sigma
-  hi <- yhat + z*bundle$sigma
-  inv <- function(x) pmax(exp(x) - 1e-6, 0)
-  
-  tibble(
-    adm0_name = feat_df$adm0_name,
-    adm1_name = feat_df$adm1_name,
-    adm1_code = feat_df$adm1_code,
-    year      = feat_df$year,
-    pred_log  = yhat,
-    pred_rate_per100k = inv(yhat),
-    lo_rate_per100k   = inv(lo),
-    hi_rate_per100k   = inv(hi)
-  )
-}
-
-# Example:
-# csvs <- list.files(local_export_dir, "^drowning_features_\\d{4}\\.csv$", full.names=TRUE)
-# pred_global   <- predict_from_ee(csvs, portable_bundle, lambda="lambda.min")
-# pred_calib    <- predict_from_ee(csvs, portable_bundle, calib_shift_tbl=country_shift)
-# top10_kenya <- pred_calib %>% filter(adm0_name=="Kenya") %>% group_by(year) %>%
-#                  slice_max(order_by = pred_rate_per100k, n=10) %>% arrange(year, desc(pred_rate_per100k))
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-############################## OLD CODE ######################################
-
-##########################################################################
-## Predict
-##########################################################################
-##########################################################################
-## Predict
-##########################################################################
-##########################################################################
-## Predict
-##########################################################################
-
-## ===========================
-## 1) Train portable model
-## ===========================
-library(dplyr)
-library(splines)
-library(glmnet)
-library(readr)
-library(tibble)
-
-# Start from your joined table 'dat'
-# Build the deployment-ready feature frame (no FE)
-feat_base <- dat %>%
-  mutate(
-    water_perm_ratio    = water_perm_share / pmax(water_any_share, 1e-9),
-    log_pop             = log(pmax(pop_total, 1))
-  ) %>%
-  transmute(
-    adm0_name, adm1_name, adm1_code, year,
-    water_any_share, water_perm_ratio,
-    t_mean_c, night_lights, precip_mm, hot_days_ge30, log_pop
-  )
-
-# Simple median impute for numerics
-median_impute <- function(df){
-  df[] <- lapply(df, function(v){
-    if (is.numeric(v)) {
-      v[!is.finite(v)] <- NA_real_
-      m <- suppressWarnings(median(v, na.rm=TRUE)); if(!is.finite(m)) m <- 0
-      v[is.na(v)] <- m
-    }
-    v
-  })
-  df
-}
-feat_base <- median_impute(feat_base)
-
-# Natural spline bases trained on the full *training* distribution
-s_any   <- ns(feat_base$water_any_share,  df = 3)
-s_ratio <- ns(feat_base$water_perm_ratio, df = 3)
-s_t     <- ns(feat_base$t_mean_c,         df = 3)
-s_nl    <- ns(feat_base$night_lights,     df = 3)
-
-# Build portable design matrix
-X_portable <- cbind(
-  ANY   = s_any,
-  RATIO = s_ratio,
-  TEMP  = s_t,
-  NL    = s_nl,
-  precip_mm     = feat_base$precip_mm,
-  hot_days_ge30 = feat_base$hot_days_ge30,
-  log_pop       = feat_base$log_pop
-)
-
-y <- dat$y  # log(rate + 1e-6)
-
-set.seed(42)
-cv_port <- cv.glmnet(X_portable, y, alpha=0.5, family="gaussian", standardize=TRUE)
-sigma_hat <- sqrt(min(cv_port$cvm))  # CV RMSE on log-scale
-
-# Save a self-contained bundle
-model_bundle <- list(
-  cv = cv_port,
-  sigma = sigma_hat,
-  # spline objects + training ranges for sanity checks
-  s_any = s_any, s_ratio = s_ratio, s_t = s_t, s_nl = s_nl,
-  train_ranges = list(
-    water_any_share   = quantile(feat_base$water_any_share,   c(.05,.95), na.rm=TRUE),
-    water_perm_ratio  = quantile(feat_base$water_perm_ratio,  c(.05,.95), na.rm=TRUE),
-    t_mean_c          = quantile(feat_base$t_mean_c,          c(.05,.95), na.rm=TRUE),
-    night_lights      = quantile(feat_base$night_lights,      c(.05,.95), na.rm=TRUE),
-    precip_mm         = quantile(feat_base$precip_mm,         c(.05,.95), na.rm=TRUE),
-    hot_days_ge30     = quantile(feat_base$hot_days_ge30,     c(.05,.95), na.rm=TRUE),
-    log_pop           = quantile(feat_base$log_pop,           c(.05,.95), na.rm=TRUE)
-  )
-)
-# saveRDS(model_bundle, "portable_drown_model.rds")
-
-
-
-
-
-## ===========================
-## 2) Predict on new EE CSV(s)
-## ===========================
-normalize_feature_cols <- function(df) {
-  # map reducer suffixes if present
-  map_to <- c(
-    "area_km2_sum"       = "area_km2",
-    "water_any_km2_sum"  = "water_any_km2",
-    "water_perm_km2_sum" = "water_perm_km2",
-    "shoreline_km_sum"   = "shoreline_km",
-    "pop_total_sum"      = "pop_total",
-    "t_mean_c_mean"      = "t_mean_c",
-    "hot_days_ge30_mean" = "hot_days_ge30",
-    "precip_mm_mean"     = "precip_mm",
-    "night_lights_mean"  = "night_lights"
-  )
-  hit <- intersect(names(map_to), names(df))
-  if (length(hit)) names(df)[match(hit, names(df))] <- unname(map_to[hit])
-  
-  canon <- c("adm0_name","adm1_name","adm1_code","year",
-             "area_km2","water_any_km2","water_any_share",
-             "water_perm_km2","water_perm_share",
-             "shoreline_km","shoreline_km_per_km2",
-             "pop_total","t_mean_c","hot_days_ge30","precip_mm","night_lights")
-  for (c in setdiff(canon, names(df))) df[[c]] <- NA
-  df <- df[, canon, drop = FALSE]
-  df$adm1_code <- as.character(df$adm1_code)
-  df$year      <- as.integer(df$year)
-  df
-}
-
-build_portable_matrix <- function(df, bundle){
-  df <- df %>%
-    mutate(
-      water_perm_ratio = water_perm_share / pmax(water_any_share, 1e-9),
-      log_pop          = log(pmax(pop_total, 1))
-    )
-  df <- median_impute(df)
-  
-  X <- cbind(
-    ANY   = predict(bundle$s_any,   df$water_any_share),
-    RATIO = predict(bundle$s_ratio, df$water_perm_ratio),
-    TEMP  = predict(bundle$s_t,     df$t_mean_c),
-    NL    = predict(bundle$s_nl,    df$night_lights),
-    precip_mm     = df$precip_mm,
-    hot_days_ge30 = df$hot_days_ge30,
-    log_pop       = df$log_pop
-  )
-  X
-}
-
-predict_from_ee <- function(csv_paths, bundle, country = NULL, region = NULL,
-                            lambda = c("lambda.min","lambda.1se"),
-                            ci = 0.95) {
-  lambda <- match.arg(lambda)
-  # 1) read + normalize
-  feat_df <- csv_paths %>%
-    lapply(\(p) readr::read_csv(p, show_col_types = FALSE)) %>%
-    lapply(normalize_feature_cols) %>%
-    bind_rows()
-  
-  # 2) subset if requested
-  if (!is.null(country)) {
-    feat_df <- feat_df %>% filter(.data$adm0_name %in% country)
-  }
-  if (!is.null(region)) {
-    # region can be adm1_name or codes
-    feat_df <- feat_df %>%
-      filter(adm1_name %in% region | adm1_code %in% region)
-  }
-  if (!nrow(feat_df)) return(tibble())
-  
-  # 3) design matrix + predict
-  Xnew <- build_portable_matrix(feat_df, bundle)
-  yhat <- as.numeric(predict(bundle$cv, newx = Xnew, s = lambda))
-  # simple normal-theory band on log scale using CV RMSE
-  z <- qnorm((1 + ci)/2)
-  lo <- yhat - z*bundle$sigma
-  hi <- yhat + z*bundle$sigma
-  
-  # back-transform to rate per 100k (remember training used log(rate + 1e-6))
-  inv <- function(x) pmax(exp(x) - 1e-6, 0)
-  tibble(
-    adm0_name = feat_df$adm0_name,
-    adm1_name = feat_df$adm1_name,
-    adm1_code = feat_df$adm1_code,
-    year      = feat_df$year,
-    pred_log  = yhat,
-    pred_rate_per100k = inv(yhat),
-    lo_rate_per100k   = inv(lo),
-    hi_rate_per100k   = inv(hi)
-  )
-}
-
-
-# 1) Fit once (done above), then:
-# model_bundle <- readRDS("portable_drown_model.rds")
-
-# 2) Predict for a single country (all years), e.g., “Kenya”
-csvs <- list.files(local_export_dir, pattern="^drowning_features_\\d{4}\\.csv$", full.names=TRUE)
-pred_ke <- predict_from_ee(csvs, model_bundle, country = "Kenya", lambda = "lambda.min", ci = 0.80)
-
-# 3) Predict for specific regions (mix of names or GAUL codes)
-pred_some <- predict_from_ee(csvs, model_bundle,
-                             country = c("India","Pakistan"),
-                             region  = c("Maharashtra","Azad Jammu and Kashmir","1547"),  # example code
-                             lambda = "lambda.1se")
-
-# 4) Top-N high-risk regions per country/year
-pred_ke %>%
-  group_by(year) %>%
-  slice_max(order_by = pred_rate_per100k, n = 10) %>%
-  arrange(year, desc(pred_rate_per100k))
-
-pdp_curve <- function(bundle, base_df, xvar, grid = NULL){
-  stopifnot(xvar %in% c("water_any_share","water_perm_ratio","t_mean_c","night_lights"))
-  med <- function(v) median(v[is.finite(v)], na.rm=TRUE)
-  
-  # medians for linear terms
-  p_med  <- med(base_df$precip_mm)
-  h_med  <- med(base_df$hot_days_ge30)
-  lp_med <- med(base_df$log_pop)
-  
-  v <- base_df[[xvar]]
-  if (is.null(grid)) grid <- seq(quantile(v, .05, na.rm=TRUE), quantile(v, .95, na.rm=TRUE), length.out=40)
-  
-  build_row <- function(xval){
-    anyB   <- predict(bundle$s_any,   if (xvar=="water_any_share")  xval else med(base_df$water_any_share))
-    ratioB <- predict(bundle$s_ratio, if (xvar=="water_perm_ratio") xval else med(base_df$water_perm_ratio))
-    tB     <- predict(bundle$s_t,     if (xvar=="t_mean_c")         xval else med(base_df$t_mean_c))
-    nlB    <- predict(bundle$s_nl,    if (xvar=="night_lights")     xval else med(base_df$night_lights))
-    cbind(ANY=anyB, RATIO=ratioB, TEMP=tB, NL=nlB,
-          precip_mm=p_med, hot_days_ge30=h_med, log_pop=lp_med)
-  }
-  Xg <- do.call(rbind, lapply(grid, build_row))
-  yhat <- as.numeric(predict(bundle$cv, newx = Xg, s = "lambda.min"))
-  tibble(x = grid, yhat = yhat)
-}
 
